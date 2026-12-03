@@ -15,6 +15,9 @@ import (
 // 每 5 秒一条事件足够让详情页看起来是连续的，又不会把事件表写爆。
 const uploadProgressInterval = 5 * time.Second
 
+// uploadStallTimeout aborts one artifact upload after this long with no bytes read.
+const uploadStallTimeout = 90 * time.Second
+
 // uploadFile 描述一个正在上传到远端的制品。
 type uploadFile struct {
 	Name      string
@@ -68,6 +71,19 @@ func (p *uploadProgress) emit(ctx context.Context, suffix, summary string, detai
 		RunID: p.runID, Actor: p.actor, Kind: p.prefix + "." + suffix,
 		TargetID: p.target, Summary: summary, Detail: detail,
 	})
+}
+
+// stalledFor reports how long the current file has gone without new bytes.
+func (p *uploadProgress) stalledFor(now time.Time) time.Duration {
+	if p == nil {
+		return 0
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.lastAt.IsZero() {
+		return 0
+	}
+	return now.Sub(p.lastAt)
 }
 
 // counters 需要在持有 p.mu 时调用。

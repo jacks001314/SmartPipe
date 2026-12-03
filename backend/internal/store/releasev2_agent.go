@@ -264,3 +264,23 @@ UPDATE release_v2_runs SET status='needs_attention', error_code=$2, error_messag
 	}
 	return n == 1, nil
 }
+
+// BlockReleaseV2Run parks a run with a terminal error code. Unlike
+// ParkReleaseV2Run, blocked runs are not picked up by the attention worker.
+func (s *Store) BlockReleaseV2Run(ctx context.Context, runID, code, reason string) (bool, error) {
+	res, err := s.db.ExecContext(ctx, `
+UPDATE release_v2_runs SET status='blocked', error_code=$2, error_message=$3, updated_at=now()
+ WHERE id=$1 AND status NOT IN ('published','cancelled','failed')
+   AND (status<>'blocked' OR error_code<>$2)`, runID, code, reason)
+	if err != nil {
+		return false, fmt.Errorf("store: block release v2 run: %w", err)
+	}
+	n, _ := res.RowsAffected()
+	if n == 1 {
+		_ = appendReleaseV2EventTx(ctx, s.db, releasev2.Event{
+			RunID: runID, Actor: "system:release", Kind: "run.blocked",
+			Summary: reason, Detail: map[string]any{"code": code},
+		})
+	}
+	return n == 1, nil
+}

@@ -247,7 +247,11 @@ func (s *Server) stageImport(ctx context.Context, p *principal, args map[string]
 		})
 		if len(results) == 0 {
 			if len(conflicted) == len(services) {
-				return blockedResult("version_already_published", failed[0]["error"].(string)), nil
+				reason := failed[0]["error"].(string)
+				if _, err := s.Store.BlockReleaseV2Run(ctx, run.ID, releasev2.ErrorContentVersionConflict, reason); err == nil {
+					run.Status = releasev2.RunBlocked
+				}
+				return blockedResult("version_already_published", reason), nil
 			}
 			return blockedResult("update_upload_failed", fmt.Sprintf("全部升级服务导入失败，可用 services=%v 只重试失败的服务", retry)), nil
 		}
@@ -491,10 +495,36 @@ func (s *Server) stageToService(ctx context.Context, service updateTarget, crede
 					return fmt.Errorf("读取制品 %s: %w", source.Name, err)
 				}
 				started := time.Now()
-				_, uploadErr := service.Client.UploadArtifact(ctx, credential, rel.ID, slot, platformOS, arch, filename, digest, size, progress.startFile(ctx, file, reader))
+				uploadCtx, cancelUpload := context.WithCancel(ctx)
+				stalled := make(chan struct{}, 1)
+				watchDone := make(chan struct{})
+				go func() {
+					ticker := time.NewTicker(15 * time.Second)
+					defer ticker.Stop()
+					for {
+						select {
+						case <-watchDone:
+							return
+						case <-ticker.C:
+							if progress.stalledFor(time.Now()) >= uploadStallTimeout {
+								stalled <- struct{}{}
+								cancelUpload()
+								return
+							}
+						}
+					}
+				}()
+				_, uploadErr := service.Client.UploadArtifact(uploadCtx, credential, rel.ID, slot, platformOS, arch, filename, digest, size, progress.startFile(ctx, file, reader))
+				close(watchDone)
+				cancelUpload()
 				closeErr := reader.Close()
 				if uploadErr != nil {
-					return fmt.Errorf("上传 %s %s: %w", name, cell, uploadErr)
+					select {
+					case <-stalled:
+						return fmt.Errorf("upload %s %s stalled for %s; aborted: %w", name, cell, uploadStallTimeout, uploadErr)
+					default:
+					}
+					return fmt.Errorf("upload %s %s: %w", name, cell, uploadErr)
 				}
 				if closeErr != nil {
 					return fmt.Errorf("关闭制品 %s: %w", source.Name, closeErr)
