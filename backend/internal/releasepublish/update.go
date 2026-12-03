@@ -474,6 +474,11 @@ func (c *UpdateClient) doStream(ctx context.Context, credentialRef, method, path
 	if body != nil && size > 0 {
 		req.ContentLength = size
 	}
+	if body != nil && size > 1<<20 {
+		// Large uploads get a fresh connection so a half-open keep-alive
+		// cannot stall the whole import on one artifact.
+		req.Close = true
+	}
 	req.Header.Set("Accept", "application/json")
 	if secret != "" {
 		req.Header.Set("Authorization", "Bearer "+secret)
