@@ -1,6 +1,9 @@
 package testlab
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestParseStoryMarkdown(t *testing.T) {
 	parsed := ParseStoryMarkdown("install-smoke.md", `---
@@ -127,5 +130,50 @@ func TestSessionSpecEventMethodsMustBeRequiredChecks(t *testing.T) {
 	spec.RequiredChecks = []string{"other"}
 	if err := spec.Validate(); err == nil {
 		t.Fatal("event method that is not a required check was accepted")
+	}
+}
+
+func TestStoryReproProbeRules(t *testing.T) {
+	probe := EngineProbe{ID: "repro_probe", Kind: "shell", RunWhen: "before_agent",
+		Shell: &ProbeShell{Executable: `C:\tools\check.exe`}}
+	story := Story{ProjectID: "p", Slug: "s", Title: "T", Body: "b", Mode: SessionModeBug,
+		Environment: "syntropy", Platform: "windows-amd64", Probes: []EngineProbe{probe}, ReproProbeID: "repro_probe"}
+	if err := story.Validate(); err != nil {
+		t.Fatalf("valid bug story rejected: %v", err)
+	}
+	nonBug := story
+	nonBug.Mode = SessionModeStory
+	if err := nonBug.Validate(); err == nil || !strings.Contains(err.Error(), "only valid for bug") {
+		t.Fatalf("repro on a story run must fail: %v", err)
+	}
+	late := story
+	late.Probes = []EngineProbe{{ID: "repro_probe", Kind: "shell", RunWhen: "after_agent", Shell: probe.Shell}}
+	if err := late.Validate(); err == nil || !strings.Contains(err.Error(), "before the agent") {
+		t.Fatalf("repro probe must run before the agent: %v", err)
+	}
+	checked := story
+	checked.Probes = []EngineProbe{{ID: "repro_probe", Kind: "shell", RunWhen: "before_agent", Check: "repro_check", Shell: probe.Shell}}
+	if err := checked.Validate(); err == nil || !strings.Contains(err.Error(), "must not record a check") {
+		t.Fatalf("repro probe must not record a check: %v", err)
+	}
+	missing := story
+	missing.Probes = nil
+	if err := missing.Validate(); err == nil || !strings.Contains(err.Error(), "not declared") {
+		t.Fatalf("missing repro probe must fail: %v", err)
+	}
+}
+
+func TestSessionReproOnlyForBugMode(t *testing.T) {
+	probe := EngineProbe{ID: "repro_probe", Kind: "shell", RunWhen: "before_agent",
+		Shell: &ProbeShell{Executable: `C:\tools\check.exe`}}
+	spec := SessionSpec{ProjectID: "p", Title: "t", Kind: "bug", Mode: "bug", Environment: "syntropy",
+		Platform: "windows-amd64", Story: "repro", TimeoutSeconds: 600,
+		Engine: &EngineSpec{Probes: []EngineProbe{probe}, Repro: &EngineRepro{ProbeID: "repro_probe"}}}
+	if err := spec.Validate(); err != nil {
+		t.Fatalf("valid bug session rejected: %v", err)
+	}
+	spec.Kind, spec.Mode = "story", "story"
+	if err := spec.Validate(); err == nil || !strings.Contains(err.Error(), "only valid for bug") {
+		t.Fatalf("repro outside bug mode must fail: %v", err)
 	}
 }

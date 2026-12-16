@@ -13,6 +13,8 @@ type Machine struct {
 	Generation int64      `json:"generation"`
 	RunID      string     `json:"run_id"`
 	SessionID  string     `json:"session_id,omitempty"`
+	Slots      int        `json:"slots"`
+	ActiveSessions int    `json:"active_sessions"`
 	LeaseUntil *time.Time `json:"lease_until,omitempty"`
 	LastSeen   *time.Time `json:"last_seen,omitempty"`
 }

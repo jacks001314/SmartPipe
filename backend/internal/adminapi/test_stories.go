@@ -18,11 +18,15 @@ func (a *API) registerTestStories(admin iris.Party) {
 	admin.Get("/test-stories", a.listTestStories)
 	admin.Post("/test-stories", a.createTestStory)
 	admin.Post("/test-stories/import", a.importTestStories)
+	admin.Post("/test-stories/import-bundle", a.importTestStoryBundle)
 	admin.Get("/test-stories/{id}", a.getTestStory)
 	admin.Put("/test-stories/{id}", a.updateTestStory)
 	admin.Delete("/test-stories/{id}", a.deleteTestStory)
 	admin.Post("/test-stories/{id}/run", a.runTestStory)
+	admin.Post("/test-stories/{id}/validate", a.validateTestStory)
+	admin.Post("/test-stories/validate", a.validateDraftTestStory)
 	admin.Post("/test-stories/run-batch", a.runTestStoriesBatch)
+	admin.Get("/test-batches/{id}", a.getTestBatch)
 }
 
 func (a *API) listTestStories(c iris.Context) {
@@ -72,38 +76,10 @@ func (a *API) importTestStories(c iris.Context) {
 		a.badRequest(c, "project_id and 1..50 stories are required")
 		return
 	}
-	type result struct {
-		Slug   string         `json:"slug"`
-		Action string         `json:"action"`
-		Story  *testlab.Story `json:"story,omitempty"`
-		Error  string         `json:"error,omitempty"`
-	}
-	out := make([]result, 0, len(in.Stories))
+	defaults := storyImportDefaults{Mode: in.Defaults.Mode, Environment: in.Defaults.Environment, Platform: in.Defaults.Platform}
+	out := make([]storyImportResult, 0, len(in.Stories))
 	for _, file := range in.Stories {
-		if len(file.Content) > testlab.MaxStoryBodyBytes {
-			out = append(out, result{filenameSlug(file.Filename), "rejected", nil, "story exceeds 512 KiB"})
-			continue
-		}
-		parsed := testlab.ParseStoryMarkdown(file.Filename, file.Content)
-		if in.Defaults.Mode != "" {
-			parsed.Mode = in.Defaults.Mode
-		}
-		if in.Defaults.Environment != "" {
-			parsed.Environment = in.Defaults.Environment
-		}
-		if in.Defaults.Platform != "" {
-			parsed.Platform = in.Defaults.Platform
-		}
-		story := testlab.Story{ProjectID: in.ProjectID, Slug: parsed.Slug, Title: parsed.Title, Body: parsed.Body,
-			Mode: parsed.Mode, Environment: parsed.Environment, Platform: parsed.Platform,
-			RequiredChecks: parsed.RequiredChecks, Tags: parsed.Tags, Events: parsed.Events,
-			TimeoutSeconds: parsed.TimeoutSeconds}
-		saved, err := a.store.UpsertImportedTestStory(c.Request().Context(), story)
-		if err != nil {
-			out = append(out, result{Slug: parsed.Slug, Action: "rejected", Error: err.Error()})
-			continue
-		}
-		out = append(out, result{Slug: saved.Slug, Action: "imported", Story: saved})
+		out = append(out, a.importStoryContent(c.Request().Context(), in.ProjectID, defaults, file.Filename, file.Content, ""))
 	}
 	c.StatusCode(http.StatusCreated)
 	_ = c.JSON(envelope{Data: iris.Map{"items": out}})
@@ -160,6 +136,9 @@ func (a *API) updateTestStory(c iris.Context) {
 		if len(patch.Events) > 0 {
 			merged.RequiredChecks = mergeCheckIDs(merged.RequiredChecks, eventMethods(patch.Events))
 		}
+	}
+	if patch.Probes != nil {
+		merged.Probes = patch.Probes
 	}
 	if patch.TimeoutSeconds != 0 {
 		merged.TimeoutSeconds = patch.TimeoutSeconds
@@ -242,9 +221,37 @@ func (a *API) runTestStoriesBatch(c iris.Context) {
 		Environment    string   `json:"environment"`
 		Platform       string   `json:"platform"`
 		TimeoutSeconds int      `json:"timeout_seconds"`
+		Strategy       string   `json:"strategy"`
 	}
 	if err := c.ReadJSON(&in); err != nil || len(in.StoryIDs) == 0 || len(in.StoryIDs) > 50 {
 		a.badRequest(c, "story_ids with 1..50 entries is required")
+		return
+	}
+	if in.Strategy == "" {
+		in.Strategy = "all"
+	}
+	if in.Strategy != "all" && in.Strategy != "fail_fast" {
+		a.badRequest(c, "strategy must be all or fail_fast")
+		return
+	}
+	projectID := ""
+	for _, raw := range in.StoryIDs {
+		id := strings.TrimSpace(raw)
+		if id == "" {
+			continue
+		}
+		if story, err := a.store.GetTestStory(c.Request().Context(), id); err == nil {
+			projectID = story.ProjectID
+			break
+		}
+	}
+	batchID, err := newTestBatchID()
+	if err != nil {
+		a.fail(c, err)
+		return
+	}
+	if err := a.store.CreateTestBatch(c.Request().Context(), batchID, projectID, in.Strategy); err != nil {
+		a.fail(c, err)
 		return
 	}
 	seen := map[string]bool{}
@@ -283,13 +290,26 @@ func (a *API) runTestStoriesBatch(c iris.Context) {
 			items = append(items, iris.Map{"story_id": storyID, "error": err.Error()})
 			continue
 		}
+		if err := a.store.AssignTestSessionBatch(c.Request().Context(), session.ID, batchID); err != nil {
+			items = append(items, iris.Map{"story_id": storyID, "error": err.Error()})
+			continue
+		}
 		a.audit(c.Request().Context(), c, "test_story.run_batch", "test_session", session.ID, &story.ProjectID, "queued", nil)
 		queued++
 		items = append(items, iris.Map{"story_id": storyID, "session": session, "token": token})
 	}
 	c.Header("Cache-Control", "no-store")
 	c.StatusCode(http.StatusCreated)
-	_ = c.JSON(envelope{Data: iris.Map{"items": items, "queued": queued}})
+	_ = c.JSON(envelope{Data: iris.Map{"batch_id": batchID, "strategy": in.Strategy, "items": items, "queued": queued}})
+}
+
+func (a *API) getTestBatch(c iris.Context) {
+	batch, sessions, err := a.store.GetTestBatch(c.Request().Context(), c.Params().Get("id"))
+	if err != nil {
+		a.testLabError(c, err)
+		return
+	}
+	_ = c.JSON(envelope{Data: iris.Map{"batch": batch, "sessions": sessions}})
 }
 
 func filenameSlug(name string) string {
@@ -367,6 +387,15 @@ func buildStorySessionSpec(story *testlab.Story, in storyRunInput) (testlab.Sess
 		StoryRef: "test-story:" + story.ID, Story: storyText, Inputs: in.Inputs,
 		RequiredChecks: required, Events: events, TimeoutSeconds: story.TimeoutSeconds, Engine: in.Engine,
 	}
+	// Probes authored on the story are the default; a run may add or override
+	// them by id without losing the ones the story already declares.
+	spec.Engine = mergeStoryProbes(spec.Engine, story.Probes)
+	if story.Mode == testlab.SessionModeBug && story.ReproProbeID != "" {
+		if spec.Engine == nil {
+			spec.Engine = &testlab.EngineSpec{}
+		}
+		spec.Engine.Repro = &testlab.EngineRepro{ProbeID: story.ReproProbeID}
+	}
 	if in.TimeoutSeconds != 0 {
 		spec.TimeoutSeconds = in.TimeoutSeconds
 	}
@@ -375,6 +404,27 @@ func buildStorySessionSpec(story *testlab.Story, in storyRunInput) (testlab.Sess
 		return testlab.SessionSpec{}, err
 	}
 	return spec, nil
+}
+
+func mergeStoryProbes(engine *testlab.EngineSpec, probes []testlab.EngineProbe) *testlab.EngineSpec {
+	if len(probes) == 0 {
+		return engine
+	}
+	if engine == nil {
+		engine = &testlab.EngineSpec{}
+	}
+	override := map[string]bool{}
+	for _, probe := range engine.Probes {
+		override[probe.ID] = true
+	}
+	merged := make([]testlab.EngineProbe, 0, len(probes)+len(engine.Probes))
+	for _, probe := range probes {
+		if !override[probe.ID] {
+			merged = append(merged, probe)
+		}
+	}
+	engine.Probes = append(merged, engine.Probes...)
+	return engine
 }
 
 func eventMethods(events []testlab.StoryEvent) []string {

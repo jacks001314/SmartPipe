@@ -42,7 +42,7 @@ func (s *Store) PutTestSessionMachineEvidence(ctx context.Context, machineID, se
 	var id string
 	err := s.db.QueryRowContext(ctx, `SELECT id FROM test_sessions
  WHERE id=$1 AND machine_id=$2 AND lease_generation=$3 AND status='RUNNING'
- AND EXISTS(SELECT 1 FROM desktop_test_machines m WHERE m.id=$2 AND m.session_id=$1 AND m.session_generation=$3 AND m.lease_until>now())`,
+ AND EXISTS(SELECT 1 FROM desktop_test_machine_slots s WHERE s.machine_id=$2 AND s.session_id=$1 AND s.session_generation=$3 AND s.lease_until>now())`,
 		sessionID, machineID, generation).Scan(&id)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", testlab.ErrState

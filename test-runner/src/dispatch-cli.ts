@@ -1,9 +1,11 @@
 import { readFile } from 'node:fs/promises';
+import { join } from 'node:path';
 import { RunnerClient } from './worker.js';
 import type { ObserveConfig } from './observe-scenario.js';
 import type { CommandScenarioConfig } from './command-scenario.js';
 import type { BundleScenarioConfig } from './bundle-scenario.js';
 import type { SessionHostConfig } from './session-host.js';
+import { sweepStaleLedgers } from './engine/process-ledger.js';
 
 // One desktop owner serves both work types: deterministic release runs first
 // (they are gate inputs), then agent sessions. Both share the local lease.
@@ -16,6 +18,10 @@ const config = JSON.parse((await readFile(path, 'utf8')).replace(/^\uFEFF/, ''))
 };
 const token = process.env.SMARTPIPE_TEST_MACHINE_TOKEN;
 if (!token) throw new Error('SMARTPIPE_TEST_MACHINE_TOKEN must be provisioned by the operator');
+// Slots above 0 are headless companions of the desktop owner: they must not
+// claim desktop runs, and they need their own engine state and port.
+const slot = Number(process.env.SMARTPIPE_TEST_SLOT ?? '0');
+if (!Number.isSafeInteger(slot) || slot < 0 || slot > 15) throw new Error('SMARTPIPE_TEST_SLOT must be 0..15');
 const abort = new AbortController();
 process.once('SIGINT', () => abort.abort(new Error('Interrupted')));
 process.once('SIGTERM', () => abort.abort(new Error('Terminated')));
@@ -28,16 +34,27 @@ try {
       : new (await import('./observe-scenario.js')).ObserveScenario(config);
   const busy = (error: unknown) => /returned 409/.test(error instanceof Error ? error.message : String(error));
   let runClaimed = false;
-  try { runClaimed = await runner.runOnce(scenario, abort.signal); }
-  // A stuck release run must not hide queued agent sessions: the desktop lease
-  // still serialises both kinds on this machine.
-  catch (error) { if (!busy(error)) throw error; console.log(JSON.stringify({status:'busy', kind:'run'})); }
+  if (slot === 0) {
+    try { runClaimed = await runner.runOnce(scenario, abort.signal); }
+    // A stuck release run must not hide queued agent sessions: the desktop lease
+    // still serialises both kinds on this machine.
+    catch (error) { if (!busy(error)) throw error; console.log(JSON.stringify({status:'busy', kind:'run'})); }
+  }
   if (runClaimed) {
     console.log(JSON.stringify({status:'reported', kind:'run'}));
   } else if (config.sessionConfig) {
-    const sessionConfig = JSON.parse((await readFile(config.sessionConfig, 'utf8')).replace(/^\uFEFF/, '')) as SessionHostConfig;
+    const sessionConfig = JSON.parse((await readFile(config.sessionConfig, 'utf8')).replace(/^\uFEFF/, '')) as
+      SessionHostConfig & {useEngine?: boolean; enginePort?: number; slot?: number};
+    if (slot > 0) {
+      sessionConfig.stateRoot = join(sessionConfig.stateRoot, 'slot-' + slot);
+      sessionConfig.enginePort = (sessionConfig.enginePort ?? 8790) + slot;
+    }
+    sessionConfig.slot = slot;
+    // A crash or reboot leaves the previous job's ledger behind; clear its
+    // children before this worker can claim anything new.
+    await sweepStaleLedgers(sessionConfig.stateRoot).catch(() => undefined);
     let claimed = false;
-    if ((sessionConfig as SessionHostConfig & {useEngine?:boolean}).useEngine) {
+    if (sessionConfig.useEngine) {
       const host = new (await import('./engine/host.js')).EngineHost(sessionConfig);
       await host.startServer();
       try { claimed = await host.runOnce(abort.signal); }

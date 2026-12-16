@@ -35,7 +35,8 @@ async function run<T>(fn: () => Promise<T>): Promise<CallToolResult> {
 interface JobView {
   id: string; mode: string; title: string; platform: string; environment: string; status: string;
   workspace: string; deadline: string;
-  spec: {events?: Array<{id: string; title: string; trigger?: string; trigger_kind?: string; method: string; expected?: string}>};
+  spec: {events?: Array<{id: string; title: string; trigger?: string; trigger_kind?: string; method: string; expected?: string}>;
+    engine?: {probes?: Array<{id: string; kind: string; title?: string; run_when?: string; check?: string}>}};
   stories: Array<{id: string; title: string; input: string; path: string; required_checks: string[];
     events: Array<{id: string; title: string; trigger?: string; trigger_kind?: string; method: string; expected?: string}>}>;
   checks: unknown[]; findings: unknown[]; inputs: Array<{name: string; kind: string; sha256: string; bytes: number}>;
@@ -62,10 +63,18 @@ server.registerTool('engine_job', {
   return {
     id: job.id, mode: job.mode, title: job.title, platform: job.platform, environment: job.environment,
     status: job.status, workspace: job.workspace, deadline: job.deadline,
-    inputs: job.inputs, stories: job.stories, events: job.spec.events ?? [], hotswap: job.hotswap ?? null,
+    inputs: job.inputs, stories: job.stories, events: job.spec.events ?? [],
+    probes: job.spec.engine?.probes ?? [], hotswap: job.hotswap ?? null,
     checks: job.checks, findings: job.findings,
   };
 }));
+
+server.registerTool('engine_probe_run', {
+  title: 'Run a probe',
+  description: 'Run one probe declared in the job (shell/http/fs/ui) and return its raw output plus the expectation verdict. Use it instead of retyping facts you can observe deterministically.',
+  inputSchema: {id: z.string().min(1).max(64)},
+  annotations: {readOnlyHint: false},
+}, async ({id}) => run(() => call('/probes/' + encodeURIComponent(id), {method: 'POST'})));
 
 server.registerTool('engine_story_list', {
   title: 'List stories',
@@ -112,7 +121,7 @@ server.registerTool('engine_finding_report', {
 
 server.registerTool('engine_evidence_upload', {
   title: 'Upload evidence',
-  description: 'Register a file from the test machine or inline base64 as evidence and return a sha256 reference.',
+  description: 'Register a file from the test machine or inline base64 as evidence and return a sha256 reference. The path must stay inside the job workspace or an operator-approved root; anything else is rejected.',
   inputSchema: {
     path: z.string().optional().describe('Absolute path on the test machine.'),
     base64: z.string().optional().describe('Inline bytes, base64 encoded.'),

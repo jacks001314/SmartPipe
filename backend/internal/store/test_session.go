@@ -122,9 +122,15 @@ func (s *Store) GetTestSession(ctx context.Context, id string) (*testlab.Session
 	return &out, nil
 }
 
-func (s *Store) ListTestSessions(ctx context.Context, projectID string) ([]testlab.Session, error) {
+func (s *Store) ListTestSessions(ctx context.Context, projectID string, limit, offset int) ([]testlab.Session, error) {
+	if limit <= 0 || limit > 500 {
+		limit = 100
+	}
+	if offset < 0 {
+		offset = 0
+	}
 	rows, err := s.db.QueryContext(ctx, `SELECT id,spec,status,machine_id,verdict,summary,created_at,started_at,finished_at,deadline
- FROM test_sessions WHERE ($1='' OR project_id=$1) ORDER BY created_at DESC LIMIT 100`, projectID)
+ FROM test_sessions WHERE ($1='' OR project_id=$1) ORDER BY created_at DESC, id DESC LIMIT $2 OFFSET $3`, projectID, limit, offset)
 	if err != nil {
 		return nil, err
 	}
@@ -143,6 +149,17 @@ func (s *Store) ListTestSessions(ctx context.Context, projectID string) ([]testl
 		out = append(out, item)
 	}
 	return out, rows.Err()
+}
+
+// CountTestSessions 返回项目下的会话总数，供控制台服务端分页。
+func (s *Store) CountTestSessions(ctx context.Context, projectID string) (int, error) {
+	var total int
+	err := s.db.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM test_sessions WHERE ($1='' OR project_id=$1)`, projectID).Scan(&total)
+	if err != nil {
+		return 0, fmt.Errorf("store: count test sessions: %w", err)
+	}
+	return total, nil
 }
 
 func (s *Store) ListTestSessionChecks(ctx context.Context, id string) ([]testlab.SessionCheck, error) {
@@ -186,6 +203,10 @@ func (s *Store) CancelTestSession(ctx context.Context, id string) error {
 	}
 	// Cancellation is final: the runner may be gone, so the machine must not
 	// stay pinned to this session until the lease expires.
+	if _, err = tx.ExecContext(ctx, `UPDATE desktop_test_machine_slots SET session_id='',session_generation=0,lease_until=NULL
+ WHERE session_id=$1`, id); err != nil {
+		return err
+	}
 	if _, err = tx.ExecContext(ctx, `UPDATE desktop_test_machines SET session_id='',session_generation=0,lease_until=NULL,last_seen=now()
  WHERE session_id=$1`, id); err != nil {
 		return err
@@ -207,9 +228,11 @@ func (s *Store) AuthenticateTestSession(ctx context.Context, id, token string) e
 	return nil
 }
 
-// ClaimTestSession leases one queued session for this machine. A machine that
-// already holds a run or a session is busy; it is never pre-empted.
-func (s *Store) ClaimTestSession(ctx context.Context, machineID string, environments ...string) (*testlab.SessionLease, error) {
+// ClaimTestSession leases one queued session into the caller's slot. A slot
+// already holding a live session is busy; expired slots are reclaimed. Two
+// jobs may share the machine only when SessionSpec.ConflictsWith says the
+// desktop assets do not overlap.
+func (s *Store) ClaimTestSession(ctx context.Context, machineID string, slot int, environments ...string) (*testlab.SessionLease, error) {
 	if len(environments) == 0 {
 		environments = []string{""}
 	}
@@ -218,26 +241,42 @@ func (s *Store) ClaimTestSession(ctx context.Context, machineID string, environm
 		return nil, err
 	}
 	defer tx.Rollback()
-	var platform, runID, sessionID string
+	var platform, runID string
 	var generation int64
-	err = tx.QueryRowContext(ctx, `SELECT platform,run_id,session_id,generation FROM desktop_test_machines
- WHERE id=$1 AND enabled=TRUE FOR UPDATE`, machineID).Scan(&platform, &runID, &sessionID, &generation)
+	var slots int
+	err = tx.QueryRowContext(ctx, `SELECT platform,run_id,generation,slots FROM desktop_test_machines
+ WHERE id=$1 AND enabled=TRUE FOR UPDATE`, machineID).Scan(&platform, &runID, &generation, &slots)
 	if err != nil {
 		return nil, err
 	}
 	if runID != "" {
 		return nil, testlab.ErrState
 	}
-	if sessionID != "" {
+	if slot < 0 || slot >= slots {
+		return nil, testlab.ErrInvalid
+	}
+	// Machines registered before the slot migration get their row lazily.
+	if _, err = tx.ExecContext(ctx, `INSERT INTO desktop_test_machine_slots(machine_id,slot) VALUES($1,$2) ON CONFLICT DO NOTHING`,
+		machineID, slot); err != nil {
+		return nil, err
+	}
+	var heldSession string
+	var heldGeneration int64
+	var heldUntil sql.NullTime
+	if err = tx.QueryRowContext(ctx, `SELECT session_id,session_generation,lease_until FROM desktop_test_machine_slots
+ WHERE machine_id=$1 AND slot=$2 FOR UPDATE`, machineID, slot).Scan(&heldSession, &heldGeneration, &heldUntil); err != nil {
+		return nil, err
+	}
+	if heldSession != "" {
 		// A session that finished while the runner was offline must not pin the
-		// machine forever. Only an expired machine lease is reclaimed; a live
-		// runner keeps its lease. A RUNNING session with an expired lease means
-		// the runner died mid-job, so it becomes BLOCKED instead of looking live.
+		// slot forever. Only an expired lease is reclaimed; a RUNNING session
+		// with an expired lease means the runner died mid-job, so it becomes
+		// BLOCKED instead of looking live.
 		var status string
 		var leaseExpired bool
 		if err = tx.QueryRowContext(ctx, `SELECT t.status,
- COALESCE((SELECT m.lease_until FROM desktop_test_machines m WHERE m.id=$2) < now(), TRUE)
- FROM test_sessions t WHERE t.id=$1`, sessionID, machineID).Scan(&status, &leaseExpired); err != nil {
+ COALESCE((SELECT s.lease_until FROM desktop_test_machine_slots s WHERE s.machine_id=$2 AND s.slot=$3) < now(), TRUE)
+ FROM test_sessions t WHERE t.id=$1`, heldSession, machineID, slot).Scan(&status, &leaseExpired); err != nil {
 			return nil, err
 		}
 		terminal := status == "PASS" || status == "FAIL" || status == "BLOCKED" || status == "CANCELLED"
@@ -247,20 +286,93 @@ func (s *Store) ClaimTestSession(ctx context.Context, machineID string, environm
 		if status == "RUNNING" {
 			if _, err = tx.ExecContext(ctx, `UPDATE test_sessions
  SET status='BLOCKED',verdict='BLOCKED',summary='runner lease expired; machine reclaimed for a new job',finished_at=now()
- WHERE id=$1 AND status='RUNNING'`, sessionID); err != nil {
+ WHERE id=$1 AND status='RUNNING'`, heldSession); err != nil {
 				return nil, err
 			}
 		}
-		if _, err = tx.ExecContext(ctx, `UPDATE desktop_test_machines SET session_id='',session_generation=0,lease_until=NULL WHERE id=$1`, machineID); err != nil {
+		if err = clearSlot(ctx, tx, machineID, slot, heldSession); err != nil {
 			return nil, err
 		}
 	}
-	var id string
-	var specJSON []byte
-	err = tx.QueryRowContext(ctx, `SELECT id,spec FROM test_sessions
+	// Sessions running in sibling slots decide what may be admitted here.
+	neighbourRows, err := tx.QueryContext(ctx, `SELECT t.spec FROM desktop_test_machine_slots s
+ JOIN test_sessions t ON t.id=s.session_id
+ WHERE s.machine_id=$1 AND s.slot<>$2 AND s.session_id<>'' AND s.lease_until>now() AND t.status='RUNNING'`,
+		machineID, slot)
+	if err != nil {
+		return nil, err
+	}
+	var neighbours []testlab.SessionSpec
+	for neighbourRows.Next() {
+		var raw []byte
+		if err = neighbourRows.Scan(&raw); err != nil {
+			neighbourRows.Close()
+			return nil, err
+		}
+		var neighbour testlab.SessionSpec
+		if json.Unmarshal(raw, &neighbour) == nil {
+			neighbours = append(neighbours, neighbour)
+		}
+	}
+	neighbourRows.Close()
+	if err = neighbourRows.Err(); err != nil {
+		return nil, err
+	}
+	candidateRows, err := tx.QueryContext(ctx, `SELECT id,spec FROM test_sessions
  WHERE status='QUEUED' AND spec->>'platform'=$1 AND (spec->>'environment'='' OR spec->>'environment'=ANY($2))
- ORDER BY created_at FOR UPDATE SKIP LOCKED LIMIT 1`, platform, environments).Scan(&id, &specJSON)
-	if errors.Is(err, sql.ErrNoRows) {
+ ORDER BY created_at FOR UPDATE SKIP LOCKED LIMIT 20`, platform, environments)
+	if err != nil {
+		return nil, err
+	}
+	var id string
+	var headlessFallback string
+	for candidateRows.Next() {
+		var candidateID string
+		var raw []byte
+		if err = candidateRows.Scan(&candidateID, &raw); err != nil {
+			candidateRows.Close()
+			return nil, err
+		}
+		var candidate testlab.SessionSpec
+		if json.Unmarshal(raw, &candidate) != nil {
+			continue
+		}
+		// Slot 0 owns the interactive desktop; companion slots are headless
+		// only. Letting a desktop job land on slot 1 would run against a
+		// product nobody started.
+		if slot > 0 && candidate.NeedsDesktop() {
+			continue
+		}
+		compatible := true
+		for _, neighbour := range neighbours {
+			if candidate.ConflictsWith(neighbour) {
+				compatible = false
+				break
+			}
+		}
+		if compatible {
+			// Slot 0 is the only desktop owner, so a queued desktop job must
+			// not queue behind an older batch of headless jobs. Headless work
+			// still gets the slot when no desktop job is waiting.
+			if slot == 0 && candidate.NeedsDesktop() {
+				id = candidateID
+				break
+			}
+			if headlessFallback == "" {
+				headlessFallback = candidateID
+			}
+		}
+	}
+	candidateRows.Close()
+	if err = candidateRows.Err(); err != nil {
+		return nil, err
+	}
+	if id == "" {
+		id = headlessFallback
+	}
+	if id == "" {
+		// An empty claim is the resident runner's liveness signal. Record it so
+		// the console can distinguish an offline machine from a connected idle one.
 		if _, uerr := tx.ExecContext(ctx, `UPDATE desktop_test_machines SET last_seen=now() WHERE id=$1`, machineID); uerr != nil {
 			return nil, uerr
 		}
@@ -269,19 +381,32 @@ func (s *Store) ClaimTestSession(ctx context.Context, machineID string, environm
 		}
 		return nil, ErrNotFound
 	}
+	generation++
+	var until, deadline time.Time
+	if err = tx.QueryRowContext(ctx, `UPDATE desktop_test_machine_slots
+ SET session_id=$3,session_generation=$4,lease_until=now()+interval '60 seconds'
+ WHERE machine_id=$1 AND slot=$2 RETURNING lease_until`, machineID, slot, id, generation).Scan(&until); err != nil {
+		return nil, err
+	}
+	if slot == 0 {
+		// Keep the legacy columns as a mirror of slot 0; older consoles and the
+		// desktop-run claim read them.
+		if _, err = tx.ExecContext(ctx, `UPDATE desktop_test_machines
+ SET generation=$2,session_id=$3,session_generation=$2,lease_until=now()+interval '60 seconds',last_seen=now()
+ WHERE id=$1`, machineID, generation, id); err != nil {
+			return nil, err
+		}
+	} else if _, err = tx.ExecContext(ctx, `UPDATE desktop_test_machines SET generation=$2,last_seen=now() WHERE id=$1`,
+		machineID, generation); err != nil {
+		return nil, err
+	}
+	var specJSON []byte
+	err = tx.QueryRowContext(ctx, `SELECT spec FROM test_sessions WHERE id=$1`, id).Scan(&specJSON)
 	if err != nil {
 		return nil, err
 	}
 	var spec testlab.SessionSpec
 	if err = json.Unmarshal(specJSON, &spec); err != nil {
-		return nil, err
-	}
-	generation++
-	var until, deadline time.Time
-	err = tx.QueryRowContext(ctx, `UPDATE desktop_test_machines
- SET session_id=$2,session_generation=$3,lease_until=now()+interval '60 seconds',last_seen=now()
- WHERE id=$1 RETURNING lease_until`, machineID, id, generation).Scan(&until)
-	if err != nil {
 		return nil, err
 	}
 	err = tx.QueryRowContext(ctx, `UPDATE test_sessions SET status='RUNNING',machine_id=$2,lease_generation=$3,
@@ -297,18 +422,28 @@ func (s *Store) ClaimTestSession(ctx context.Context, machineID string, environm
 	if err != nil {
 		return nil, err
 	}
-	return &testlab.SessionLease{SessionID: id, MachineID: machineID, Generation: generation,
+	return &testlab.SessionLease{SessionID: id, MachineID: machineID, Generation: generation, Slot: slot,
 		ExpiresAt: until, Deadline: deadline, Session: session}, nil
 }
-
 func (s *Store) HeartbeatTestSession(ctx context.Context, machineID, sessionID string, generation int64) (time.Time, time.Time, error) {
 	var until, deadline time.Time
-	err := s.db.QueryRowContext(ctx, `UPDATE desktop_test_machines m SET last_seen=now(),lease_until=now()+interval '60 seconds'
- WHERE m.id=$1 AND m.session_id=$2 AND m.session_generation=$3 AND m.enabled=TRUE AND m.lease_until>now()
+	var slot int
+	err := s.db.QueryRowContext(ctx, `UPDATE desktop_test_machine_slots s SET lease_until=now()+interval '60 seconds'
+ WHERE s.machine_id=$1 AND s.session_id=$2 AND s.session_generation=$3 AND s.lease_until>now()
+ AND EXISTS(SELECT 1 FROM desktop_test_machines m WHERE m.id=$1 AND m.enabled=TRUE)
  AND EXISTS(SELECT 1 FROM test_sessions t WHERE t.id=$2 AND t.status='RUNNING' AND t.machine_id=$1 AND t.lease_generation=$3)
- RETURNING m.lease_until`, machineID, sessionID, generation).Scan(&until)
+ RETURNING s.slot, s.lease_until`, machineID, sessionID, generation).Scan(&slot, &until)
 	if errors.Is(err, sql.ErrNoRows) {
 		return until, deadline, testlab.ErrState
+	}
+	if err != nil {
+		return until, deadline, err
+	}
+	if slot == 0 {
+		_, err = s.db.ExecContext(ctx, `UPDATE desktop_test_machines SET last_seen=now(),lease_until=now()+interval '60 seconds'
+ WHERE id=$1 AND session_id=$2`, machineID, sessionID)
+	} else {
+		_, err = s.db.ExecContext(ctx, `UPDATE desktop_test_machines SET last_seen=now() WHERE id=$1`, machineID)
 	}
 	if err != nil {
 		return until, deadline, err
@@ -531,9 +666,11 @@ func (s *Store) FinishTestSessionReport(ctx context.Context, machineID, sessionI
 	}
 	defer tx.Rollback()
 	var id string
-	err = tx.QueryRowContext(ctx, `SELECT id FROM desktop_test_machines
- WHERE id=$1 AND session_id=$2 AND session_generation=$3 AND enabled=TRUE AND lease_until>now() FOR UPDATE`,
-		machineID, sessionID, generation).Scan(&id)
+	err = tx.QueryRowContext(ctx, `SELECT id FROM test_sessions
+ WHERE id=$1 AND machine_id=$2 AND lease_generation=$3 AND status='RUNNING'
+ AND EXISTS(SELECT 1 FROM desktop_test_machine_slots s
+  WHERE s.machine_id=$2 AND s.session_id=$1 AND s.session_generation=$3 AND s.lease_until>now())
+ FOR UPDATE`, sessionID, machineID, generation).Scan(&id)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, testlab.ErrState
 	}
@@ -542,8 +679,9 @@ func (s *Store) FinishTestSessionReport(ctx context.Context, machineID, sessionI
 	}
 	var specJSON []byte
 	var storedVerdict string
-	err = tx.QueryRowContext(ctx, `SELECT spec,agent_verdict FROM test_sessions
- WHERE id=$1 AND machine_id=$2 AND lease_generation=$3 AND status='RUNNING' FOR UPDATE`, sessionID, machineID, generation).Scan(&specJSON, &storedVerdict)
+	var batchID string
+	err = tx.QueryRowContext(ctx, `SELECT spec,agent_verdict,batch_id FROM test_sessions
+ WHERE id=$1 AND machine_id=$2 AND lease_generation=$3 AND status='RUNNING' FOR UPDATE`, sessionID, machineID, generation).Scan(&specJSON, &storedVerdict, &batchID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, testlab.ErrState
 	}
@@ -609,6 +747,16 @@ func (s *Store) FinishTestSessionReport(ctx context.Context, machineID, sessionI
  WHERE id=$1 AND status='RUNNING'`, sessionID, verdict, summary); err != nil {
 		return nil, err
 	}
+	// fail_fast groups abandon everything still queued; the session that just
+	// failed keeps its own verdict for the batch view.
+	if batchID != "" && verdict != "PASS" {
+		if _, err = tx.ExecContext(ctx, `UPDATE test_sessions t
+ SET status='CANCELLED',verdict='CANCELLED',summary='fail_fast: an earlier story in this batch did not pass',finished_at=now()
+ FROM test_batches b
+ WHERE b.id=$1 AND b.strategy='fail_fast' AND t.batch_id=$1 AND t.status='QUEUED'`, batchID); err != nil {
+			return nil, err
+		}
+	}
 	if _, err = tx.ExecContext(ctx, `UPDATE test_session_commands SET status='CANCELLED',finished_at=now()
  WHERE session_id=$1 AND status='PENDING' AND kind<>'finish'`, sessionID); err != nil {
 		return nil, err
@@ -622,19 +770,42 @@ func (s *Store) FinishTestSessionReport(ctx context.Context, machineID, sessionI
 // ReleaseTestSession acknowledges that local cleanup finished. Without it the
 // machine stays busy even after a terminal session, matching run semantics.
 func (s *Store) ReleaseTestSession(ctx context.Context, machineID, sessionID string, generation int64) error {
-	res, err := s.db.ExecContext(ctx, `UPDATE desktop_test_machines m SET session_id='',session_generation=0,lease_until=NULL,last_seen=now()
- WHERE m.id=$1 AND m.session_id=$2 AND m.session_generation=$3
- AND EXISTS(SELECT 1 FROM test_sessions t WHERE t.id=$2 AND t.status IN ('PASS','FAIL','BLOCKED','CANCELLED'))`,
-		machineID, sessionID, generation)
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
-	n, err := res.RowsAffected()
-	if err != nil {
-		return err
-	}
-	if n != 1 {
+	defer tx.Rollback()
+	var slot int
+	err = tx.QueryRowContext(ctx, `SELECT slot FROM desktop_test_machine_slots
+ WHERE machine_id=$1 AND session_id=$2 AND session_generation=$3 FOR UPDATE`,
+		machineID, sessionID, generation).Scan(&slot)
+	if errors.Is(err, sql.ErrNoRows) {
+		// Cancellation frees the slot before the runner can acknowledge it.
+		// Releasing an already-free terminal session is success, not conflict.
+		var status string
+		if qerr := tx.QueryRowContext(ctx, `SELECT status FROM test_sessions WHERE id=$1`, sessionID).Scan(&status); qerr != nil {
+			return testlab.ErrState
+		}
+		switch status {
+		case "PASS", "FAIL", "BLOCKED", "CANCELLED":
+			return tx.Commit()
+		}
 		return testlab.ErrState
 	}
-	return nil
+	if err != nil {
+		return err
+	}
+	var status string
+	if err = tx.QueryRowContext(ctx, `SELECT status FROM test_sessions WHERE id=$1 FOR UPDATE`, sessionID).Scan(&status); err != nil {
+		return err
+	}
+	switch status {
+	case "PASS", "FAIL", "BLOCKED", "CANCELLED":
+	default:
+		return testlab.ErrState
+	}
+	if err = clearSlot(ctx, tx, machineID, slot, sessionID); err != nil {
+		return err
+	}
+	return tx.Commit()
 }

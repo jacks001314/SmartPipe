@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api, ApiError } from "../api";
+import { Pager, usePaging } from "../components/Pager";
 import type { Project, ReleaseV2AgentView, ReleaseV2Bundle, ReleaseV2Event, ReleaseV2Executor, ReleaseV2ExecutorDeployResult, ReleaseV2Preview, ReleaseV2Run, ReleaseV2Target } from "../types";
 import type { Notify } from "../App";
 import { ReleaseV2ConfigModal } from "./ReleaseV2ConfigModal";
@@ -285,6 +286,8 @@ export function ReleaseV2Page({ notify, view = "runs", runId, onBack, onOpenRun 
   const [form, setForm] = useState({ project_id: "" });
   const [versionInput, setVersionInput] = useState("");
   const [configOpen, setConfigOpen] = useState(false);
+  const { paged: pagedExecutors, pager: executorsPager } = usePaging(executors, 10);
+  const { paged: pagedRuns, pager: runsPager } = usePaging(runs, 10);
 
   const generateBootstrap = async () => {
     setBootBusy(true);
@@ -738,11 +741,12 @@ export function ReleaseV2Page({ notify, view = "runs", runId, onBack, onOpenRun 
           </div>
         )}
         <div className="card-body" style={{ padding: 0 }}>
+          <div className="table-scroll">
           <table className="table">
             <thead><tr><th>执行器</th><th>平台</th><th>状态</th><th>版本</th><th>最近心跳</th><th /></tr></thead>
             <tbody>
               {executors.length === 0 && <tr><td colSpan={6} className="empty">还没有执行器注册；在上面填 SSH 信息部署一台。</td></tr>}
-              {executors.map((x) => (
+              {pagedExecutors.map((x) => (
                 <tr key={x.id}>
                   <td>{x.id}</td>
                   <td>{x.os}/{x.arch}</td>
@@ -758,6 +762,10 @@ export function ReleaseV2Page({ notify, view = "runs", runId, onBack, onOpenRun 
               ))}
             </tbody>
           </table>
+          </div>
+          <div style={{ padding: "0 12px 12px" }}>
+            <Pager {...executorsPager} sizes={[10, 20, 50]} label="执行器" />
+          </div>
         </div>
       </div>
 
@@ -766,11 +774,12 @@ export function ReleaseV2Page({ notify, view = "runs", runId, onBack, onOpenRun 
           <div><div className="card-title">发版运行</div><div className="card-sub">{error || "每次构建、校验、暂存与渠道推进都在这里留痕。"}</div></div>
         </div>
         <div className="card-body" style={{ padding: 0 }}>
+          <div className="table-scroll">
           <table className="table">
             <thead><tr><th>版本</th><th>模式</th><th>状态</th><th>渠道</th><th>提交</th><th>创建时间</th><th /></tr></thead>
             <tbody>
               {runs.length === 0 && <tr><td colSpan={7} className="empty">还没有发版运行。</td></tr>}
-              {runs.map((r) => (
+              {pagedRuns.map((r) => (
                 <tr key={r.id}>
                   <td>{r.version}</td>
                   <td>{r.mode}</td>
@@ -783,6 +792,10 @@ export function ReleaseV2Page({ notify, view = "runs", runId, onBack, onOpenRun 
               ))}
             </tbody>
           </table>
+          </div>
+          <div style={{ padding: "0 12px 12px" }}>
+            <Pager {...runsPager} sizes={[10, 20, 50]} label="发版运行" />
+          </div>
         </div>
       </div>
 

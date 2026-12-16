@@ -53,25 +53,26 @@ export function LoginPage({ onSuccess, hint }: { onSuccess: (session: AuthSessio
         <div className="login-right">
           <div className="login-form-title">登录配置中心</div>
           <div className="login-form-sub">使用用户名和密码继续</div>
-          <div className="field">
-            <label>用户名</label>
-            <input value={username} onChange={(e) => setUsername(e.target.value)} autoComplete="username" />
-          </div>
-          <div className="field" style={{ marginTop: 14 }}>
-            <label>密码</label>
-            <input
-              type="password"
-              value={password}
-              onChange={(e) => setPassword(e.target.value)}
-              onKeyDown={(e) => { if (e.key === "Enter") void submit(); }}
-              autoComplete="current-password"
-              placeholder="输入密码"
-            />
-          </div>
-          <div className="login-error">{error || hint}</div>
-          <button className="btn primary login-submit" disabled={busy} onClick={() => void submit()}>
-            {busy ? "登录中…" : "登录"}
-          </button>
+          <form className="login-form" onSubmit={(e) => { e.preventDefault(); void submit(); }}>
+            <div className="field">
+              <label>用户名</label>
+              <input value={username} onChange={(e) => setUsername(e.target.value)} autoComplete="username" />
+            </div>
+            <div className="field" style={{ marginTop: 14 }}>
+              <label>密码</label>
+              <input
+                type="password"
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                autoComplete="current-password"
+                placeholder="输入密码"
+              />
+            </div>
+            <div className="login-error">{error || hint}</div>
+            <button type="submit" className="btn primary login-submit" disabled={busy}>
+              {busy ? "登录中…" : "登录"}
+            </button>
+          </form>
           <div className="login-note">
             登录状态保存在 HttpOnly 会话 Cookie 中，关闭浏览器后按服务端有效期失效。
           </div>

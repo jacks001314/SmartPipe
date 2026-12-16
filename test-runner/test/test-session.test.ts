@@ -4,7 +4,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from 'node:ht
 import { mkdtemp, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { SessionAgentClient } from '../src/session-client.js';
+import { SessionAgentClient, SessionMachineClient } from '../src/session-client.js';
 import { SessionHost } from '../src/session-host.js';
 
 type Json = Record<string, unknown>;
@@ -51,6 +51,28 @@ test('agent client runs a command and downloads evidence', async () => {
     const download = await client.download('abc');
     assert.equal(download.bytes.toString(), 'payload');
     assert.ok(calls.some(c => c === 'GET /test-session/s1/command/c1?wait_ms=15000'));
+  } finally {
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  }
+});
+
+test('session claim carries the runner slot', async () => {
+  const bodies: Json[] = [];
+  const server = createServer(async (req, res) => {
+    if (req.url === '/test-runner/session/claim' && req.method === 'POST') {
+      bodies.push(await body(req));
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+    send(res, 404);
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  const port = (server.address() as {port:number}).port;
+  try {
+    const client = new SessionMachineClient('http://127.0.0.1:' + port, 'machine-x', 't'.repeat(64));
+    assert.equal(await client.claim(['syntropy'], 2), undefined);
+    assert.deepEqual(bodies[0], {environments: ['syntropy'], slot: 2});
   } finally {
     await new Promise<void>(resolve => server.close(() => resolve()));
   }

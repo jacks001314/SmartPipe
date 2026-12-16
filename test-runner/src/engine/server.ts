@@ -1,9 +1,10 @@
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { mkdir, readFile, realpath, writeFile } from 'node:fs/promises';
+import { join, resolve, sep } from 'node:path';
 import type { Finding, SessionCheck } from './contract.js';
 import { validateFinding } from './contract.js';
 import type { JobRegistry } from './job-state.js';
+import { runProbe } from './probe.js';
 import { captureScreenshot } from './screenshot.js';
 
 export interface EngineServerOptions {
@@ -16,6 +17,8 @@ export interface EngineServerOptions {
   screenshotCDPPort?: number;
   screenshotCDPURLMatch?: string;
   screenshotCDPProcess?: string;
+  /** Extra directories an agent may read evidence from, beyond the job workspace. */
+  evidenceRoots?: string[];
   log?: (message: string) => void;
 }
 
@@ -26,6 +29,14 @@ export interface EngineServerHandle {
 }
 
 const MAX_BODY = 12 << 20;
+
+/** True when `candidate` is inside `root`; path comparison is case-insensitive on Windows. */
+function inside(root: string, candidate: string): boolean {
+  const normalize = (value: string) => process.platform === 'win32' ? value.toLowerCase() : value;
+  const base = normalize(resolve(root));
+  const full = normalize(resolve(candidate));
+  return full === base || full.startsWith(base + sep);
+}
 
 async function body(req: IncomingMessage): Promise<Buffer> {
   const chunks: Buffer[] = [];
@@ -94,8 +105,47 @@ export async function startEngineServer(options: EngineServerOptions): Promise<E
         if (!input.id || !['PASS', 'FAIL', 'BLOCKED', 'SKIPPED'].includes(input.status)) {
           return json(res, 400, {error: 'invalid check'});
         }
+        // SmartPipe downgrades a PASS without evidence to BLOCKED, but the
+        // agent would only learn that at the end. Reject it here so the model
+        // corrects itself while it still owns the desktop.
+        if (input.status === 'PASS' && !input.evidence?.trim()) {
+          return json(res, 400, {error: 'PASS requires evidence: capture a screenshot or upload a file first'});
+        }
         const checks = await options.registry.check(jobID, input);
         return json(res, 200, {data: {checks}});
+      }
+      if (parts[3] === 'probes' && req.method === 'GET' && parts.length === 4) {
+        return json(res, 200, {data: {probes: job.spec.engine?.probes ?? []}});
+      }
+      if (parts[3] === 'gate' && req.method === 'GET' && parts.length === 4) {
+        const path = join(options.stateRoot, jobID, 'gate.json');
+        try {
+          return json(res, 200, {data: JSON.parse(await readFile(path, 'utf8'))});
+        } catch {
+          return json(res, 404, {error: 'gate report is not available'});
+        }
+      }
+      if (parts[3] === 'probes' && req.method === 'POST' && parts.length === 5) {
+        const probeID = decodeURIComponent(parts[4] ?? '');
+        const probeSpec = (job.spec.engine?.probes ?? []).find(item => item.id === probeID);
+        if (!probeSpec) return json(res, 404, {error: 'unknown probe'});
+        const result = await runProbe(probeSpec, {
+          workspace: job.workspace, jobRoot: join(options.stateRoot, jobID),
+          installRoot: job.installRoot,
+        });
+        let reference: string | null = null;
+        if (probeSpec.check) {
+          reference = await options.registry.addEvidence(jobID, 'probe-' + probeSpec.id + '.json', 'application/json',
+            Buffer.from(JSON.stringify(result, null, 2)));
+          const status = result.status === 'skipped' ? 'SKIPPED'
+            : result.expect ? (result.expect.matched ? 'PASS' : 'FAIL')
+            : (result.status === 'ok' ? 'PASS' : 'FAIL');
+          await options.registry.check(jobID, {
+            id: probeSpec.check, status, evidence: reference,
+            note: (result.expect?.detail ?? result.error ?? result.status).slice(0, 4000),
+          });
+        }
+        return json(res, 200, {data: {result, check: probeSpec.check ?? null, evidence: reference}});
       }
       if (parts[3] === 'findings' && req.method === 'POST') {
         const input = JSON.parse((await body(req)).toString('utf8')) as Finding;
@@ -111,8 +161,17 @@ export async function startEngineServer(options: EngineServerOptions): Promise<E
         let mime = input.mime_type || 'application/octet-stream';
         if (input.base64) bytes = Buffer.from(input.base64, 'base64');
         else if (input.path) {
-          bytes = await readFile(input.path);
-          if (!input.mime_type) mime = /\.png$/i.test(input.path) ? 'image/png' : /\.json$/i.test(input.path) ? 'application/json' : 'text/plain';
+          // This is the engine's only outbound channel for local files. Without
+          // a bound, a prompt-injected agent could upload credentials. Resolve
+          // symlinks first so a link inside the workspace cannot point outside.
+          const target = await realpath(input.path).catch(() => undefined);
+          if (!target) return json(res, 404, {error: 'evidence file not found'});
+          const roots = [job.workspace, join(options.stateRoot, jobID), ...(options.evidenceRoots ?? [])];
+          if (!roots.some(root => root && inside(root, target))) {
+            return json(res, 403, {error: 'evidence path is outside the job workspace'});
+          }
+          bytes = await readFile(target);
+          if (!input.mime_type) mime = /\.png$/i.test(target) ? 'image/png' : /\.json$/i.test(target) ? 'application/json' : 'text/plain';
         } else return json(res, 400, {error: 'path or base64 is required'});
         const reference = await options.registry.addEvidence(jobID, input.name || input.path || '', mime, bytes);
         return json(res, 200, {data: {reference, bytes: bytes.length}});

@@ -16,6 +16,7 @@ func (a *API) registerTestMachines(admin iris.Party, app *iris.Application) {
 	admin.Get("/test-machines", a.listTestMachines)
 	admin.Post("/test-machines/{id}/enabled", a.setTestMachineEnabled)
 	admin.Post("/test-machines/{id}/recover", a.recoverTestMachine)
+	admin.Post("/test-machines/{id}/slots", a.setTestMachineSlots)
 	admin.Get("/test-runs/{id}/evidence/{digest}", a.getTestEvidence)
 	p := app.Party("/test-runner")
 	p.Use(a.testMachineAuth)
@@ -29,6 +30,7 @@ func (a *API) createTestMachine(c iris.Context) {
 	c.SetMaxRequestBodySize(4096)
 	var in struct {
 		Platform string `json:"platform"`
+		Slots    int    `json:"slots"`
 	}
 	if c.ReadJSON(&in) != nil {
 		a.badRequest(c, "invalid machine")
@@ -56,6 +58,12 @@ func (a *API) createTestMachine(c iris.Context) {
 		a.fail(c, err)
 		return
 	}
+	if in.Slots > 1 {
+		if err := a.store.SetDesktopMachineSlots(c.Request().Context(), machineID, in.Slots); err != nil {
+			a.fail(c, err)
+			return
+		}
+	}
 	a.audit(c.Request().Context(), c, "test_machine.create", "test_machine", machineID, nil, "ok", nil)
 	c.Header("Cache-Control", "no-store")
 	c.StatusCode(http.StatusCreated)
@@ -68,6 +76,23 @@ func (a *API) listTestMachines(c iris.Context) {
 		return
 	}
 	_ = c.JSON(envelope{Data: items})
+}
+func (a *API) setTestMachineSlots(c iris.Context) {
+	c.SetMaxRequestBodySize(4096)
+	var in struct {
+		Slots int `json:"slots"`
+	}
+	if c.ReadJSON(&in) != nil {
+		a.badRequest(c, "invalid slot count")
+		return
+	}
+	if err := a.store.SetDesktopMachineSlots(c.Request().Context(), c.Params().Get("id"), in.Slots); err != nil {
+		a.testLabError(c, err)
+		return
+	}
+	a.audit(c.Request().Context(), c, "test_machine.slots", "test_machine", c.Params().Get("id"), nil, "ok",
+		map[string]any{"slots": in.Slots})
+	_ = c.JSON(envelope{Data: iris.Map{"slots": in.Slots}})
 }
 func (a *API) testMachineAuth(c iris.Context) {
 	id := c.GetHeader("X-Test-Machine-ID")

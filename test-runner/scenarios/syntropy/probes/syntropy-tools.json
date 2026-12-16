@@ -1,0 +1,47 @@
+{
+  "_comment": "Wrap the repo's own tooling as shell probes. Run from an uploaded workspace input named 'workspace'. These are optional probes: a failure is recorded but does not block unless required is true.",
+  "probes": [
+    {
+      "id": "typecheck",
+      "title": "pnpm typecheck",
+      "kind": "shell",
+      "run_when": "on_demand",
+      "required": false,
+      "timeout_ms": 600000,
+      "shell": {
+        "executable": "C:\\Windows\\System32\\cmd.exe",
+        "args": ["/c", "pnpm typecheck"],
+        "cwd": "${WORKSPACE}\\desktop_app"
+      },
+      "expect": {"exit_code": [0]}
+    },
+    {
+      "id": "desktop_smoke",
+      "title": "node tools/smoke-desktop.mjs",
+      "kind": "shell",
+      "run_when": "on_demand",
+      "required": false,
+      "timeout_ms": 300000,
+      "shell": {
+        "executable": "C:\\Windows\\System32\\cmd.exe",
+        "args": ["/c", "node tools\\smoke-desktop.mjs"],
+        "cwd": "${WORKSPACE}\\desktop_app"
+      },
+      "expect": {"exit_code": [0]}
+    },
+    {
+      "id": "stability_soak",
+      "title": "node tools/stability/run.mjs --scenario soak-smoke",
+      "kind": "shell",
+      "run_when": "on_demand",
+      "required": false,
+      "timeout_ms": 600000,
+      "shell": {
+        "executable": "C:\\Windows\\System32\\cmd.exe",
+        "args": ["/c", "node tools\\stability\\run.mjs --scenario soak-smoke"],
+        "cwd": "${WORKSPACE}\\desktop_app"
+      },
+      "expect": {"exit_code": [0]}
+    }
+  ]
+}

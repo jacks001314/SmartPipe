@@ -81,6 +81,10 @@ export const api = {
   updateTestStory: (id: string, body: Partial<import('./testlab-types').TestStory>) =>
     request<import('./testlab-types').TestStory>("/test-stories/" + encodeURIComponent(id), { method: "PUT", body }),
   deleteTestStory: (id: string) => request<void>("/test-stories/" + encodeURIComponent(id), { method: "DELETE" }),
+  validateTestStory: (id: string) =>
+    request<import('./testlab-types').StoryCoverage>("/test-stories/" + encodeURIComponent(id) + "/validate", { method: "POST" }),
+  validateTestStoryDraft: (story: Record<string, unknown>) =>
+    request<import('./testlab-types').StoryCoverage>("/test-stories/validate", { method: "POST", body: story }),
   importTestStories: (body: { project_id: string; defaults?: { mode?: string; environment?: string; platform?: string };
     stories: Array<{ filename: string; content: string }> }) =>
     request<{ items: Array<{ slug: string; action: string; story?: import('./testlab-types').TestStory; error?: string }> }>(
@@ -89,11 +93,19 @@ export const api = {
     engine?: import('./testlab-types').EngineSpec; event_ids?: string[] }) =>
     request<{ session: import('./testlab-types').TestSession; token: string }>(
       "/test-stories/" + encodeURIComponent(id) + "/run", { method: "POST", body }),
-  runTestStoriesBatch: (body: { story_ids: string[]; environment?: string; platform?: string; timeout_seconds?: number }) =>
-    request<{ queued: number; items: Array<{ story_id: string; session?: import('./testlab-types').TestSession;
-      token?: string; error?: string }> }>("/test-stories/run-batch", { method: "POST", body }),
+  runTestStoriesBatch: (body: { story_ids: string[]; environment?: string; platform?: string;
+    timeout_seconds?: number; strategy?: "all" | "fail_fast" }) =>
+    request<{ batch_id: string; strategy: string; queued: number; items: Array<{ story_id: string;
+      session?: import('./testlab-types').TestSession; token?: string; error?: string }> }>(
+      "/test-stories/run-batch", { method: "POST", body }),
+  getTestBatch: (id: string) => request<{ batch: import('./testlab-types').TestBatch;
+    sessions: import('./testlab-types').TestSession[] }>("/test-batches/" + encodeURIComponent(id)),
   listTestSessions: async (projectId?: string) => (await request<import('./testlab-types').TestSession[]>(
     "/test-sessions?project_id=" + encodeURIComponent(projectId ?? ""))) ?? [],
+  listTestSessionsPage: async (projectId: string, limit: number, offset: number) =>
+    await request<{ items: import('./testlab-types').TestSession[]; total: number; limit: number; offset: number }>(
+      "/test-sessions?paged=1&project_id=" + encodeURIComponent(projectId) +
+      "&limit=" + limit + "&offset=" + offset),
   getTestSession: (id: string) => request<import('./testlab-types').TestSession>("/test-sessions/" + encodeURIComponent(id)),
   listTestSessionInputs: async (id: string) => (await request<import('./testlab-types').TestSessionInput[]>(
     "/test-sessions/" + encodeURIComponent(id) + "/inputs")) ?? [],
@@ -246,6 +258,10 @@ export const api = {
     request<LanxinMessage[]>("/lanxin/messages?limit=" + limit + (botId ? "&bot_id=" + encodeURIComponent(botId) : "")),
   listAudit: (limit = 100, action = "") =>
     request<AuditEntry[]>("/audit?limit=" + limit + (action ? "&action=" + encodeURIComponent(action) : "")),
+  listAuditPage: (limit: number, offset: number, action = "") =>
+    request<{ items: AuditEntry[]; total: number; limit: number; offset: number }>(
+      "/audit?paged=1&limit=" + limit + "&offset=" + offset +
+      (action ? "&action=" + encodeURIComponent(action) : "")),
 
   listResources: () => request<RuntimeResource[]>("/resources"),
   listAvailableResources: (tag = "") =>

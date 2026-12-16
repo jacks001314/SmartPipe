@@ -65,13 +65,43 @@ Syntropy.exe
 
 ### 2.3 可复用的 Syntropy 测试资产
 
+> 完整的现有测试体系（六层、四种故事载体、报告格式、判定口径）见
+> `docs/Syntropy现有测试体系分析.md`。下表只列引擎会直接调用的入口。
+
 | 资产 | 位置 | 引擎如何使用 |
 |---|---|---|
-| 稳定性场景 JSON | `desktop_app/tools/stability/scenarios/*.json` | 作为故事中的命令目标或输入包内容 |
-| Windows 冒烟脚本 | `desktop_app/tools/smoke-*.ps1` | 故事直接调用，Agent 记录输出与截图 |
-| Playwright 规格 | `desktop_app/tests/e2e/*.spec.ts` | 需要测试构建时由调度准备 |
-| 质量门禁 | `npm run verify` / `test:quality-gates` / `test:boundaries` | 适合作为源码工作区里的快速检查 |
-| App Server 自动化 | `desktop_app/tools/stability/lib/app-server.mjs` | 参数与握手方式的参考实现 |
+| 稳定性场景 | `desktop_app/tools/stability/scenarios/*.json` + `run.mjs` | 作为故事事件执行，读 `report.json`/`checks.csv` 转方法 |
+| 稳定性公共库 | `desktop_app/tools/stability/lib/` | App Server 启动/握手、进程树、网络/磁盘注入、CDP 的参考实现 |
+| Playwright 规格 | `desktop_app/tests/e2e/*.spec.ts` | 需要 `package:e2e` 产物；JSON reporter 转方法 |
+| 真实场景 | `integration/scenarios/` | 真 Master/gRPC/磁盘；读 `report.json` 的 `scenarios[].metrics` |
+| 冒烟脚本 | `desktop_app/tools/smoke-*.mjs` | 故事直接调用，Agent 记录输出与截图 |
+| 质量门禁 | `pnpm verify` / `test:quality-gates` / `test:boundaries` | 源码工作区的快速检查 |
+| App Server REST | `web_backend` 的 `/api/*`、`/ws/*` | API 触发与断言，不必点界面 |
+| 桌面隔离启动 | `desktop_app/tests/e2e/support/desktop-cluster.ts` | 私有 run root、`--user-data-dir`、外置 App Server |
+
+两条硬约束：
+
+- 发布包的 Electron fuse（`EnableEmbeddedAsarIntegrityValidation`、`OnlyLoadAppFromAsar`）在
+  `SYNTROPY_E2E_BUILD=1` 时也不关闭，`app.asar` 不能热替换；UI 改动必须重新打包。
+- 发布包关闭 Node inspector fuse，Playwright 只能 `connectOverCDP`，不能用 `_electron.launch`。
+
+### 2.4 外部参考：Codex app 逆向仓库的探针式测试
+
+> 完整分析见 `docs/CodexApp测试体系分析.md`，落地顺序见 `docs/测试引擎优化计划-v1.md`。
+> §2.3 列出的是**回归侧**资产，本节补的是**探索侧**。
+
+`D:\qax\reagent\dev\git\codex_app_rev` 不是回归测试套件，而是取证式方法论：证据分等级、探针可重跑、报告落盘、产物自检。引擎只吸收四点：
+
+| 机制 | 出处 | 引擎用途 |
+|---|---|---|
+| fixture 隔离的探针骨架：临时 `CODEX_HOME` + JSONL RPC + `report[]` + `N/M 调用成功` 汇总 + 报告落盘 | `probe/*.mjs`（9 个） | 组件热替换后先探测现状，再由故事断言 |
+| 方法 × 参数矩阵：未知方法 / 缺参 / 假窗口 id / 参数组合，断言错误契约 | `codex_compute_use/tools/probe_matrix.py`（29 用例） | 组件换版本后的契约自检故事 |
+| 用 snake/serde 解析错误反推必填字段与类型 | `codex_compute_use/tools/probe_fields.py` | 新组件接入时自动生成方法说明 |
+| 产物自检：相对链接可达、JSON 可解析、注册表引用存在、文档数字对账 | `.work/selfcheck.mjs`、`.work/verify-numbers.mjs` | 故事索引、报告字段、文档三者不漂移 |
+
+不照搬：A/B/C 证据分级（那是对文档可信度的分级，不是用例判定）、asar 逆向流水线与版本快照（属于逆向工具链，引擎只消费其产出的注册表 JSON）、全手动触发（引擎必须能被调度器拉起）。
+
+需要改造后才能用：探针只记录不判定（引擎要补 `verdict`）、串行无并发预算（要受 job 超时与取消约束）、只 kill 直接子进程（要接管进程树）、9 个脚本报告字段不统一（要定统一 probe 报告 schema）。
 
 ## 3. 职责边界
 
@@ -414,3 +444,32 @@ Agent 的执行能力来自 Codex 原生 shell/文件/进程工具，不再需�
 |---|---|---|
 | `session-c24a3ff2d69cf76845db20d2cae9df90` | 停止应用 → 替换插件样式 → 重启 → agent 验证 + CDP 截图 | PASS；`plugin_file_swapped`、`app_window_after_swap` 均 PASS |
 | `session-99149ed4dd732e4f61a6ca58130e44fe` | 替换后 `exec exit 1` 故意失败 | BLOCKED；文件已还原，`restore_steps` 重新拉起 Syntropy |
+
+## 12. 确定性探针层（2026-11-20，代码已落地）
+
+Agent 从"执行者"退到"探针调度与判定者"：能在本机确定性验证的事实不再交给模型。
+
+```text
+materialize → fingerprint(before) → hotswap
+  → probes(before_agent)   ← 失败即 BLOCKED，不启动 Agent
+  → Agent（engine_probe_run / engine_check_record / engine_finding_report）
+  → probes(after_agent) → fingerprint(after) → report.json → restore → 后端复核
+```
+
+| 能力 | 落点 | 说明 |
+|---|---|---|
+| 四种探针 | `test-runner/src/engine/probe.ts` | `shell`（绝对可执行 + workspace/install 内 cwd）、`http`、`fs`（workspace 或安装根内，含 sha256）、`ui`（Windows 窗口查询） |
+| 精确断言 | 同上 `evaluateExpect()` | `exit_code`/`status`/`json_path`/`equals`/`matches`/`contains`/`at_least`/`exists`；全部成立才算通过，没有分数 |
+| 路径占位符 | 同上 `expandProbeValue()` | `${WORKSPACE}`、`${JOB_ROOT}`、`${INSTALL_ROOT}`；展开后仍做白名单校验 |
+| 事实报告 | `report.ts` + `jobRoot/report.json` | 输入摘要、故事、版本与关键文件 sha256（前后）、探针结果、检查项；作为 `application/json` 证据上传 |
+| 故事携带探针 | `Story.probes`（迁移 64） | 触发时与 run 请求的 `engine.probes` 按 id 合并，请求优先；事件用 `probe_id` 指向探针 |
+| 控制台 | `TestStoriesPage.tsx` | 探针 JSON 编辑与客户端校验、事件 `probe_id` 补全、会话详情里的探针表与指纹变化 |
+| 契约矩阵 | `gate.ts`（`mode: gate`） | 基线 × 当前方法清单 → `added/removed/changed`，移除记 blocker、签名变化记 major；可选负向请求记录错误契约；`gate.json` 可经 `GET /v1/jobs/{id}/gate` 读取 |
+| 启动自检 | `stories.ts` `storyCheckWarnings()` | 故事"验收检查"里的方法名与 `required_checks` 对账（探针 `check` 视为已声明），不一致只记 warning，不阻塞 |
+
+Syntropy 仓库自带工具（`pnpm typecheck`、`tools/smoke-desktop.mjs`、`tools/stability/run.mjs`）
+已封装为 `test-runner/scenarios/syntropy/probes/syntropy-tools.json` 中的可选 shell 探针；
+local master 健康检查在 `backend-health.json`；热替换核对在 `hotswap-verify.json`。
+
+未覆盖：UI 探针只判断窗口是否存在/标题匹配，点击与输入仍由 Agent 的 CDP/CUA 完成；
+`gate` 方法矩阵与 `needs_desktop` 分级并发属于下一阶段（见优化计划 W12/W13）。

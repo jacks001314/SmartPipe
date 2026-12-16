@@ -225,3 +225,56 @@ node test-runner\examples\session-smoke.mjs
 故事放在 `stories/`，是纯 Markdown；`required_checks` 仍在服务端判定，Agent 自报的
 PASS 不能跳过必测项和证据校验。`stories/install-smoke.md` 只验证安装和主窗口，
 `stories/local-backend-health.md` 验证 local master/gateway；两者不能互相替代。
+
+## 探针（probes）
+
+故事负责"做什么"，探针负责"事实是什么"。`probes/` 下的文件是可直接并入
+`session.engine.probes` 的片段（取其中的 `probes` 数组）：
+
+| 文件 | 用途 | 关键点 |
+|---|---|---|
+| `backend-health.json` | local master 是否返回 200、主窗口是否存在 | `before_agent` 的 `http` 探针失败会让任务直接 BLOCKED，不启动 Agent |
+| `hotswap-verify.json` | 热替换后的文件与二进制 | `fs` 探针允许 `${INSTALL_ROOT}`；`shell` 探针直接执行 `nbot dns` |
+| `syntropy-tools.json` | 仓库自带工具链 | 把 `pnpm typecheck`、`tools/smoke-desktop.mjs`、`tools/stability/run.mjs --scenario soak-smoke` 包成可选 shell 探针 |
+
+路径占位符在运行时展开，不用按机器写死：
+
+- `${WORKSPACE}`：本 job 的 workspace 根（已解包、已校验的输入）；
+- `${JOB_ROOT}`：job 状态目录（报告、证据、备份都在这里）；
+- `${INSTALL_ROOT}`：Syntropy 安装根（`%LOCALAPPDATA%\Programs\Syntropy`）。
+
+`shell.executable` 必须是绝对路径或以占位符开头；`shell.cwd` 相对 workspace
+（也可写占位符）；`fs.path` 相对 workspace，或 `${INSTALL_ROOT}/...`。
+运行时仍会做一次越界检查，占位符不是绕过白名单的手段。
+
+判定语义：`expect` 的每个字段都必须成立，没有打分。`run_when` 分三档：
+`before_agent`（失败即 BLOCKED）、`on_demand`（Agent 通过 `engine_probe_run`
+主动调用）、`after_agent`（收尾时执行，结果进入 `report.json`）。
+`required: false` 的探针失败只记录，不阻塞。
+
+事件与探针的对应关系写在故事事件上：
+
+```json
+{"id":"backend_up","title":"本地后端可用","method":"backend_port","probe_id":"local_master","trigger_kind":"http"}
+```
+
+`probe.check` 与事件的 `method` 使用同一套 check id，控制台据此把探针结果直接
+显示成一条检查项；`probe_id` 只是把两者在编辑界面上关联起来。
+
+不要用探针跑全量 `pnpm verify`：那是调度侧门禁，不是单机热替换的验收入口。
+
+## 契约矩阵（mode=gate）
+
+`gate.example.json` 是一次完整的 gate 会话：不启动 Agent，只用基线方法清单与当前
+清单做差集，并可选地对活接口发"缺参/空参"的负向请求。
+
+- `baseline` 指向调度侧上传的 blob；`current_probe` 指向一条 `shell`/`http` 探针，
+  其 stdout 必须是方法清单 JSON（支持 `["a/b"]`、`{"methods":[...]}`、
+  `{"groups":{...}}` 和 `_APP_SERVER_METHODS.json` 的 `groups` 结构）。
+- 签名只取 `signature`，其次 `kind` + `params`；`files` 等构建噪声不参与比较，
+  所以一次重新打包不会误报"签名变化"。
+- 结果写到 `jobRoot/gate.json`，同时作为证据上传；`GET /v1/jobs/{id}/gate` 可读。
+- 检查项固定为 `gate_baseline`、`gate_removed`、`gate_changed`、`gate_added`、
+  `gate_negative`；方法被移除记 `blocker`，签名变化与负向契约不符记 `major`。
+- `fail_on_removed` / `fail_on_changed` 默认 `true`；设为 `false` 时差异仍会记录，
+  但判定为 PASS。

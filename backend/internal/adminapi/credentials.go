@@ -2,7 +2,6 @@ package adminapi
 
 import (
 	"net/http"
-	"strconv"
 	"strings"
 
 	"github.com/kataras/iris/v12"
@@ -139,16 +138,21 @@ func (a *API) testCredential(c iris.Context) {
 }
 
 func (a *API) listAudit(c iris.Context) {
-	limit := 100
-	if v := c.URLParam("limit"); v != "" {
-		if parsed, err := strconv.Atoi(v); err == nil && parsed > 0 {
-			limit = parsed
-		}
-	}
+	ctx := c.Request().Context()
+	limit, offset := queryPaging(c, 100, 500)
 	prefix := c.URLParam("action")
-	items, err := a.store.ListAudit(c.Request().Context(), limit, prefix)
+	items, err := a.store.ListAudit(ctx, limit, offset, prefix)
 	if err != nil {
 		a.fail(c, err)
+		return
+	}
+	if wantsPaged(c) {
+		total, err := a.store.CountAudit(ctx, prefix)
+		if err != nil {
+			a.fail(c, err)
+			return
+		}
+		_ = c.JSON(envelope{Data: iris.Map{"items": items, "total": total, "limit": limit, "offset": offset}})
 		return
 	}
 	_ = c.JSON(envelope{Data: items})

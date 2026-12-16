@@ -73,10 +73,30 @@ func newSessionID() (string, error) {
 	return "session-" + hex.EncodeToString(id[:]), nil
 }
 
+func newTestBatchID() (string, error) {
+	var id [8]byte
+	if _, err := rand.Read(id[:]); err != nil {
+		return "", err
+	}
+	return "batch-" + hex.EncodeToString(id[:]), nil
+}
+
 func (a *API) listTestSessions(c iris.Context) {
-	items, err := a.store.ListTestSessions(c.Request().Context(), c.URLParam("project_id"))
+	ctx := c.Request().Context()
+	projectID := c.URLParam("project_id")
+	limit, offset := queryPaging(c, 100, 500)
+	items, err := a.store.ListTestSessions(ctx, projectID, limit, offset)
 	if err != nil {
 		a.fail(c, err)
+		return
+	}
+	if wantsPaged(c) {
+		total, err := a.store.CountTestSessions(ctx, projectID)
+		if err != nil {
+			a.fail(c, err)
+			return
+		}
+		_ = c.JSON(envelope{Data: iris.Map{"items": items, "total": total, "limit": limit, "offset": offset}})
 		return
 	}
 	_ = c.JSON(envelope{Data: items})
@@ -352,12 +372,21 @@ func (a *API) claimTestSession(c iris.Context) {
 	c.SetMaxRequestBodySize(4096)
 	var in struct {
 		Environments []string `json:"environments"`
+		Slot         *int     `json:"slot"`
 	}
 	if c.ReadJSON(&in) != nil || len(in.Environments) > 16 {
 		a.badRequest(c, "environments required")
 		return
 	}
-	lease, err := a.store.ClaimTestSession(c.Request().Context(), c.Values().GetString("test_machine"), in.Environments...)
+	slot := 0
+	if in.Slot != nil {
+		slot = *in.Slot
+	}
+	if slot < 0 || slot > 15 {
+		a.badRequest(c, "slot must be 0..15")
+		return
+	}
+	lease, err := a.store.ClaimTestSession(c.Request().Context(), c.Values().GetString("test_machine"), slot, in.Environments...)
 	if errors.Is(err, store.ErrNotFound) {
 		c.StatusCode(http.StatusNoContent)
 		return

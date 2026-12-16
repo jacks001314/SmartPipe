@@ -17,6 +17,7 @@ export interface SessionCommand {
 }
 export interface SessionLease {
   session_id: string; machine_id: string; generation: number;
+  slot?: number;
   expires_at: string; deadline: string; session: SessionInfo;
 }
 
@@ -117,8 +118,8 @@ export class SessionMachineClient {
   private headers(): Record<string,string> {
     return {'Content-Type':'application/json','Authorization':'Bearer '+this.token,'X-Test-Machine-ID':this.machineID};
   }
-  async claim(environments: string[], signal?: AbortSignal): Promise<SessionLease|undefined> {
-    return call<SessionLease>(this.base, '/test-runner/session/claim', {method:'POST',headers:this.headers(),body:JSON.stringify({environments})}, signal);
+  async claim(environments: string[], slot = 0, signal?: AbortSignal): Promise<SessionLease|undefined> {
+    return call<SessionLease>(this.base, '/test-runner/session/claim', {method:'POST',headers:this.headers(),body:JSON.stringify({environments,slot})}, signal);
   }
   async heartbeat(sessionID: string, generation: number, signal?: AbortSignal): Promise<{expires_at:string;deadline:string}> {
     const data = await call<{expires_at:string;deadline:string}>(this.base, '/test-runner/session/heartbeat',

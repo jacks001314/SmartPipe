@@ -4,6 +4,7 @@ param(
   [string]$TokenFile = 'C:\SmartPipeTest\machine.token',
   [string]$NodeExe = 'C:\Program Files\nodejs\node.exe',
   [string]$LogFile = 'C:\SmartPipeTest\runner.log',
+  [ValidateRange(0,15)][int]$Slot = 0,
   [switch]$Loop,
   [int]$IntervalSec = 20
 )
@@ -12,7 +13,7 @@ if ($Loop -and ($IntervalSec -lt 5 -or $IntervalSec -gt 3600)) { throw 'Interval
 
 # A scheduled task or an operator may start a second copy. Keep one desktop
 # owner per machine; the backend lease is the second line of defence.
-$mutex = New-Object System.Threading.Mutex($false, 'Local\SmartPipeTestRunner')
+$mutex = New-Object System.Threading.Mutex($false, ('Local\SmartPipeTestRunner-' + $Slot))
 $ownsMutex = $false
 try {
   $ownsMutex = $mutex.WaitOne(0)
@@ -26,6 +27,8 @@ if (-not $ownsMutex) {
 }
 
 Set-Location -LiteralPath $RunnerRoot
+$env:SMARTPIPE_TEST_SLOT = [string]$Slot
+if ($Slot -gt 0 -and $LogFile) { $LogFile = $LogFile -replace '\.log$', ('.slot' + $Slot + '.log') }
 if (-not (Test-Path -LiteralPath $TokenFile)) { throw "Machine token file is missing: $TokenFile" }
 $env:SMARTPIPE_TEST_MACHINE_TOKEN = (Get-Content -LiteralPath $TokenFile -Raw).Trim()
 $settings = Get-Content -LiteralPath $Config -Raw | ConvertFrom-Json
@@ -73,7 +76,9 @@ try {
   # live UI. The engine uses the app's DevTools port when one is configured,
   # because a disconnected RDP desktop paints Electron windows as flat grey.
   $app = $settings.desktopApp
-  if ($app -and $app.executable) {
+  # Only the desktop owner brings the product up; headless companion slots
+  # must not restart or focus the UI the other slot is testing.
+  if ($Slot -eq 0 -and $app -and $app.executable) {
     $processName = if ($app.processName) { [string]$app.processName } else { [IO.Path]::GetFileNameWithoutExtension([string]$app.executable) }
     if (-not (Get-Process -Name $processName -ErrorAction SilentlyContinue)) {
       Write-Host "Starting desktop app $($app.executable)"

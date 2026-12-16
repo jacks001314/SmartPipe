@@ -48,7 +48,8 @@ func (s *Store) AuthenticateDesktopMachine(ctx context.Context, id, token string
 	return nil
 }
 func (s *Store) ListDesktopMachines(ctx context.Context) ([]testlab.Machine, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id,platform,enabled,generation,run_id,session_id,lease_until,last_seen FROM desktop_test_machines ORDER BY id LIMIT 500`)
+	rows, err := s.db.QueryContext(ctx, `SELECT m.id,m.platform,m.enabled,m.generation,m.run_id,m.session_id,m.lease_until,m.last_seen,m.slots,
+ (SELECT count(*) FROM desktop_test_machine_slots s WHERE s.machine_id=m.id AND s.session_id<>'') FROM desktop_test_machines m ORDER BY m.id LIMIT 500`)
 	if err != nil {
 		return nil, err
 	}
@@ -56,7 +57,7 @@ func (s *Store) ListDesktopMachines(ctx context.Context) ([]testlab.Machine, err
 	out := []testlab.Machine{}
 	for rows.Next() {
 		var m testlab.Machine
-		if err = rows.Scan(&m.ID, &m.Platform, &m.Enabled, &m.Generation, &m.RunID, &m.SessionID, &m.LeaseUntil, &m.LastSeen); err != nil {
+		if err = rows.Scan(&m.ID, &m.Platform, &m.Enabled, &m.Generation, &m.RunID, &m.SessionID, &m.LeaseUntil, &m.LastSeen, &m.Slots, &m.ActiveSessions); err != nil {
 			return nil, err
 		}
 		out = append(out, m)
@@ -81,7 +82,12 @@ func (s *Store) ClaimDesktopRun(ctx context.Context, machineID string, scenarios
 	if err != nil {
 		return nil, err
 	}
-	if busy != "" || sessionID != "" {
+	var activeSessions int
+	if err = tx.QueryRowContext(ctx, `SELECT count(*) FROM desktop_test_machine_slots
+ WHERE machine_id=$1 AND session_id<>'' AND lease_until>now()`, machineID).Scan(&activeSessions); err != nil {
+		return nil, err
+	}
+	if busy != "" || sessionID != "" || activeSessions > 0 {
 		return nil, testlab.ErrState
 	}
 	var run testlab.Run

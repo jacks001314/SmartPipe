@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { api, ApiError } from "../api";
+import { Pager, usePaging } from "../components/Pager";
 import type { SchedulerMessage, SchedulerOverview, SchedulerWorker } from "../types";
 import type { Notify } from "../App";
 import { SchedulerWorkerPage } from "./SchedulerWorkerPage";
@@ -221,6 +222,11 @@ export function SchedulerPage({ notify }: { notify: Notify }) {
     }
   }, [workers, filter]);
 
+  const { paged: pagedTasks, pager: taskPager, reset: resetTaskPage } = usePaging(filtered, 15);
+  const messageList = useMemo(() => messages.slice(0, 50), [messages]);
+  const { paged: pagedMessages, pager: messagePager } = usePaging(messageList, 20);
+  useEffect(() => { resetTaskPage(); }, [filter, resetTaskPage]);
+
   const runAction = async (w: SchedulerWorker, action: "pause" | "resume" | "retry" | "stop") => {
     if (action === "stop" && !window.confirm("停止「" + (w.issue_title || "#" + w.issue_number) + "」？当前执行会被取消，工作区将回收。")) return;
     setBusy(w.id + action);
@@ -341,12 +347,14 @@ export function SchedulerPage({ notify }: { notify: Notify }) {
           {filtered.length === 0 ? (
             <div className="empty"><h3>没有匹配的任务</h3><div className="tiny">切换筛选条件，或等待新的蓝信消息进入调度器。</div></div>
           ) : (
+            <>
+            <div className="table-scroll">
             <table className="table scheduler-table">
               <thead>
                 <tr><th>任务</th><th>状态</th><th>当前动作</th><th>已运行</th><th>心跳 / 更新</th><th></th></tr>
               </thead>
               <tbody>
-                {filtered.map((w) => (
+                {pagedTasks.map((w) => (
                   <tr key={w.id}>
                     <td>
                       <div className="scheduler-task-title">
@@ -381,6 +389,11 @@ export function SchedulerPage({ notify }: { notify: Notify }) {
                 ))}
               </tbody>
             </table>
+            </div>
+            <div style={{ padding: "0 12px 12px" }}>
+              <Pager {...taskPager} sizes={[15, 30, 60]} label="任务" />
+            </div>
+            </>
           )}
         </div>
       </div>
@@ -399,10 +412,12 @@ export function SchedulerPage({ notify }: { notify: Notify }) {
           ) : messages.length === 0 ? (
             <div className="empty"><h3>还没有消息记录</h3><div className="tiny">蓝信消息进入调度器后会出现在这里。</div></div>
           ) : (
+            <>
+            <div className="table-scroll">
             <table className="table scheduler-message-table">
               <thead><tr><th>时间</th><th>会话 / 发送人</th><th>内容</th><th>处理结果</th><th>Issue</th></tr></thead>
               <tbody>
-                {messages.slice(0, 50).map((m) => (
+                {pagedMessages.map((m) => (
                   <tr key={m.id}>
                     <td className="tiny">{new Date(m.created_at).toLocaleString()}</td>
                     <td><div>{m.group_name || m.chat_id}</div><div className="tiny">{m.sender_name || m.user_id}</div></td>
@@ -418,6 +433,11 @@ export function SchedulerPage({ notify }: { notify: Notify }) {
                 ))}
               </tbody>
             </table>
+            </div>
+            <div style={{ padding: "0 12px 12px" }}>
+              <Pager {...messagePager} sizes={[20, 50]} label="消息" />
+            </div>
+            </>
           )}
         </div>
       </div>

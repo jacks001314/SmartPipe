@@ -39,6 +39,75 @@ export interface EngineAgentSpec {
   env?: Record<string, string>;
 }
 
+export const PROBE_KINDS = ['shell', 'http', 'fs', 'ui'] as const;
+export const PROBE_RUN_WHEN = ['before_agent', 'on_demand', 'after_agent'] as const;
+export type ProbeKind = (typeof PROBE_KINDS)[number];
+export type ProbeRunWhen = (typeof PROBE_RUN_WHEN)[number];
+
+/**
+ * What a probe asserts. Every field is an exact condition: the engine never
+ * scores a probe, it only reports whether the expectation held.
+ */
+export interface ProbeExpect {
+  exit_code?: number[];
+  status?: number[];
+  json_path?: string;
+  equals?: unknown;
+  matches?: string;
+  contains?: string;
+  at_least?: number;
+  exists?: boolean;
+}
+
+/** One deterministic step the engine runs itself, before or beside the agent. */
+export interface EngineProbeSpec {
+  id: string;
+  title?: string;
+  kind: ProbeKind;
+  run_when?: ProbeRunWhen;
+  timeout_ms?: number;
+  /** A failing probe with required=false is recorded but does not block the job. */
+  required?: boolean;
+  /** Check id (test method) this probe's result is recorded under. */
+  check?: string;
+  expect?: ProbeExpect;
+  shell?: { executable: string; args?: string[]; cwd?: string; env?: Record<string, string> };
+  http?: { url: string; method?: string; headers?: Record<string, string>; body?: string };
+  fs?: { path: string };
+  ui?: { title?: string; full_screen?: boolean };
+}
+
+export interface EngineGateBaselineSpec {
+  input: string;
+  path: string;
+}
+
+export interface EngineGateNegativeSpec {
+  url: string;
+  method?: string;
+  headers?: Record<string, string>;
+  /** Body template; `${METHOD}` is replaced with the method name. */
+  body?: string;
+  expect?: ProbeExpect;
+  timeout_ms?: number;
+  max_methods?: number;
+}
+
+/**
+ * `mode: gate` compares a baseline contract with the current build and can
+ * probe the live endpoint's error contract. It never starts the agent.
+ */
+export interface EngineGateSpec {
+  baseline: EngineGateBaselineSpec;
+  /** Probe id whose stdout is the current manifest. */
+  current_probe?: string;
+  /** Or a manifest file inside another input. */
+  current?: EngineGateBaselineSpec;
+  negative?: EngineGateNegativeSpec;
+  fail_on_removed?: boolean;
+  fail_on_changed?: boolean;
+}
+
 /** One story trigger and the check id (test method) that validates it. */
 export interface StoryEventSpec {
   id: string;
@@ -47,6 +116,8 @@ export interface StoryEventSpec {
   trigger_kind?: 'ui' | 'shell' | 'http' | 'manual';
   method: string;
   expected?: string;
+  /** Links the event to an engine probe that decides the method's result. */
+  probe_id?: string;
 }
 
 export interface EngineSpec {
@@ -54,8 +125,16 @@ export interface EngineSpec {
   stories?: EngineStorySpec[];
   hotswap?: HotswapSpec;
   agent?: EngineAgentSpec;
+  probes?: EngineProbeSpec[];
+  gate?: EngineGateSpec;
+  /** Bug runs must prove the defect with a failing probe before the agent starts. */
+  repro?: EngineReproSpec;
   env?: Record<string, string>;
   workdir?: string;
+}
+
+export interface EngineReproSpec {
+  probe_id: string;
 }
 
 export interface SessionSpec {
@@ -125,6 +204,16 @@ export function validCheckID(value: unknown): value is string {
   return typeof value === 'string' && /^[a-zA-Z0-9_.-]{1,80}$/.test(value);
 }
 
+function isAbsolutePath(value: string): boolean {
+  return value.startsWith('/') || value.startsWith('\\') || /^[a-zA-Z]:[\\/]/.test(value) ||
+    /^\$\{(WORKSPACE|JOB_ROOT|INSTALL_ROOT)\}[\\/]/i.test(value);
+}
+
+/** Relative to the workspace, or an absolute/placeholder path the runner re-checks at runtime. */
+function isProbeFSPath(value: string): boolean {
+  return isSafeRelative(value) || isAbsolutePath(value);
+}
+
 /** Validate the story event contract the console authored. */
 export function validateStoryEvents(events: StoryEventSpec[] | undefined): string[] {
   if (!events?.length) return [];
@@ -142,6 +231,9 @@ export function validateStoryEvents(events: StoryEventSpec[] | undefined): strin
     methods.add(event.method);
     if (event.trigger_kind && !TRIGGER_KINDS.includes(event.trigger_kind)) errors.push('invalid trigger_kind for ' + event.id);
     if ((event.trigger ?? '').length > 4000 || (event.expected ?? '').length > 4000) errors.push('event text too long for ' + event.id);
+    if (event.probe_id !== undefined && !/^[a-z0-9][a-z0-9_-]{0,63}$/.test(event.probe_id)) {
+      errors.push('invalid probe_id for ' + event.id);
+    }
   }
   return errors;
 }
@@ -176,6 +268,66 @@ export function validateEngineSpec(spec: EngineSpec | undefined): string[] {
     }
   }
   if (spec.agent?.sandbox && !SANDBOX.includes(spec.agent.sandbox)) errors.push('invalid agent sandbox');
+  const probes = spec.probes ?? [];
+  if (probes.length > 32) errors.push('too many probes');
+  const probeIDs = new Set<string>();
+  for (const probe of probes) {
+    if (!/^[a-z0-9][a-z0-9_-]{0,63}$/.test(probe.id ?? '')) errors.push('invalid probe id ' + probe.id);
+    if (probeIDs.has(probe.id)) errors.push('duplicate probe id ' + probe.id);
+    probeIDs.add(probe.id);
+    if (!PROBE_KINDS.includes(probe.kind)) errors.push('invalid probe kind for ' + probe.id);
+    if (probe.run_when && !PROBE_RUN_WHEN.includes(probe.run_when)) errors.push('invalid run_when for ' + probe.id);
+    if (probe.timeout_ms !== undefined &&
+      (!Number.isSafeInteger(probe.timeout_ms) || probe.timeout_ms < 100 || probe.timeout_ms > 600_000)) {
+      errors.push('invalid timeout_ms for ' + probe.id);
+    }
+    if (probe.check && !validCheckID(probe.check)) errors.push('invalid probe check ' + probe.check);
+    if (probe.kind === 'shell' && !isAbsolutePath(probe.shell?.executable ?? '')) {
+      errors.push('probe shell executable must be absolute: ' + probe.id);
+    }
+    if (probe.kind === 'http' && !/^https?:\/\//i.test(probe.http?.url ?? '')) {
+      errors.push('probe http url must be http(s): ' + probe.id);
+    }
+    if (probe.kind === 'fs' && !isProbeFSPath(probe.fs?.path ?? '')) {
+      errors.push('probe fs path must be relative to the workspace or an allowed root: ' + probe.id);
+    }
+    if (probe.expect && !Object.keys(probe.expect).length) errors.push('probe expect must not be empty: ' + probe.id);
+  }
+  const gate = spec.gate;
+  if (spec.repro) {
+    const repro = probes.find(probe => probe.id === spec.repro?.probe_id);
+    if (!repro) errors.push('repro probe is not declared: ' + spec.repro.probe_id);
+    else {
+      if ((repro.run_when ?? 'on_demand') !== 'before_agent') errors.push('repro probe must run before the agent');
+      if (repro.check) errors.push('repro probe must not record a check');
+    }
+  }
+  if (gate) {
+    if (!names.has(gate.baseline.input)) errors.push('gate baseline references unknown input');
+    if (!isSafeRelative(gate.baseline.path)) errors.push('invalid gate baseline path');
+    if (!gate.current_probe && !gate.current) errors.push('gate needs current_probe or a current manifest');
+    if (gate.current_probe && gate.current) errors.push('gate accepts either current_probe or current');
+    if (gate.current_probe && !probeIDs.has(gate.current_probe)) {
+      errors.push('gate current_probe is not declared: ' + gate.current_probe);
+    }
+    if (gate.current) {
+      if (!names.has(gate.current.input)) errors.push('gate current references unknown input');
+      if (!isSafeRelative(gate.current.path)) errors.push('invalid gate current path');
+    }
+    const negative = gate.negative;
+    if (negative) {
+      if (!/^https?:\/\//i.test(negative.url ?? '')) errors.push('gate negative url must be http(s)');
+      if (negative.timeout_ms !== undefined &&
+        (!Number.isSafeInteger(negative.timeout_ms) || negative.timeout_ms < 100 || negative.timeout_ms > 600_000)) {
+        errors.push('invalid gate negative timeout_ms');
+      }
+      if (negative.max_methods !== undefined &&
+        (!Number.isSafeInteger(negative.max_methods) || negative.max_methods < 1 || negative.max_methods > 500)) {
+        errors.push('invalid gate max_methods');
+      }
+      if (negative.expect && !Object.keys(negative.expect).length) errors.push('gate negative expect must not be empty');
+    }
+  }
   return errors;
 }
 

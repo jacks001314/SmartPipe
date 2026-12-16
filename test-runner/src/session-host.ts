@@ -105,7 +105,7 @@ export class SessionHost {
     this.lease = lease;
     let assignment: SessionLease | undefined;
     try {
-      assignment = await client.claim(this.config.environments ?? [''], signal);
+      assignment = await client.claim(this.config.environments ?? [''], 0, signal);
       if (!assignment) return false;
       if (assignment.machine_id !== this.config.machineID || !Number.isSafeInteger(assignment.generation) || assignment.generation < 1) {
         throw new Error('Invalid session assignment identity');

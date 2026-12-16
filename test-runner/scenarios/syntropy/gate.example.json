@@ -1,0 +1,43 @@
+{
+  "_comment": "mode=gate 的一次会话样例：基线方法清单来自调度侧上传的 blob，当前清单由 shell 探针现场产出。把 baseline sha256、清单路径和 --list-methods 换成 Syntropy 实际可用的命令。",
+  "project_id": "<project>",
+  "title": "契约矩阵：App Server 方法",
+  "mode": "gate",
+  "environment": "syntropy",
+  "platform": "windows-amd64",
+  "timeout_seconds": 900,
+  "engine": {
+    "inputs": [
+      {"name": "baseline", "kind": "stories", "sha256": "<64-hex>", "unpack": "none", "target": "baseline-methods.json"}
+    ],
+    "probes": [
+      {
+        "id": "app_server_methods",
+        "title": "导出当前 App Server 方法清单",
+        "kind": "shell",
+        "timeout_ms": 60000,
+        "shell": {
+          "executable": "C:\\Windows\\System32\\cmd.exe",
+          "args": ["/c", "syntropy-app-server.exe --list-methods"],
+          "cwd": "${INSTALL_ROOT}\\resources\\bin\\win32-x64"
+        },
+        "expect": {"exit_code": [0]}
+      }
+    ],
+    "gate": {
+      "baseline": {"input": "baseline", "path": "baseline-methods.json"},
+      "current_probe": "app_server_methods",
+      "fail_on_removed": true,
+      "fail_on_changed": true,
+      "negative": {
+        "url": "http://127.0.0.1:3333/rpc",
+        "method": "POST",
+        "headers": {"Content-Type": "application/json"},
+        "body": "{\"method\":\"${METHOD}\",\"params\":{}}",
+        "expect": {"status": [400, 404, 422]},
+        "max_methods": 30,
+        "timeout_ms": 5000
+      }
+    }
+  }
+}

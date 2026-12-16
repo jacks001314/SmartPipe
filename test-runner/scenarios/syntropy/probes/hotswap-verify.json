@@ -1,0 +1,28 @@
+{
+  "_comment": "Verify a component hotswap facts-first: the file exists in the install root and the swapped binary still runs.",
+  "probes": [
+    {
+      "id": "swapped_file",
+      "title": "hotswapped component exists in the install root",
+      "kind": "fs",
+      "run_when": "after_agent",
+      "check": "app_swapped",
+      "timeout_ms": 5000,
+      "fs": {"path": "${INSTALL_ROOT}/resources/plugins/quant/ui/styles.css"},
+      "expect": {"exists": true}
+    },
+    {
+      "id": "swapped_binary",
+      "title": "swapped nbot still answers dns",
+      "kind": "shell",
+      "run_when": "on_demand",
+      "check": "nbot_smoke",
+      "timeout_ms": 60000,
+      "shell": {
+        "executable": "${INSTALL_ROOT}\\resources\\node\\artifacts\\nbot-windows-amd64.exe",
+        "args": ["dns"]
+      },
+      "expect": {"exit_code": [0]}
+    }
+  ]
+}

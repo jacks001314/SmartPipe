@@ -1,0 +1,25 @@
+{
+  "_comment": "Merge into session.engine.probes. The local master of the installed Syntropy listens on 127.0.0.1:3333.",
+  "probes": [
+    {
+      "id": "local_master",
+      "title": "local master answers on 3333",
+      "kind": "http",
+      "run_when": "before_agent",
+      "check": "backend_port",
+      "timeout_ms": 5000,
+      "http": {"url": "http://127.0.0.1:3333/", "method": "GET"},
+      "expect": {"status": [200]}
+    },
+    {
+      "id": "master_window",
+      "title": "Syntropy main window is present",
+      "kind": "ui",
+      "run_when": "on_demand",
+      "check": "app_window",
+      "timeout_ms": 20000,
+      "ui": {"title": "Syntropy"},
+      "expect": {"json_path": "$.count", "at_least": 1}
+    }
+  ]
+}

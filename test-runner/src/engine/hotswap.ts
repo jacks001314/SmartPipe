@@ -120,6 +120,8 @@ export class HotswapExecutor {
     sourceRoot: string;
     installRoot?: string;
     log?: (message: string) => void;
+    /** Records every process the plan starts so the engine can clean up. */
+    onStart?: (pid: number, command: string, keepAfterJob: boolean) => void;
   }) {}
 
   get steps(): AppliedStep[] { return [...this.applied]; }
@@ -221,6 +223,7 @@ export class HotswapExecutor {
           });
           child.unref();
           this.started.push(step);
+          this.options.onStart?.(child.pid ?? 0, step.executable, phase === 'restore');
           done('ok', step.executable + ' pid=' + child.pid);
           return;
         }

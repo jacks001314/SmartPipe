@@ -29,6 +29,8 @@ export interface EngineJobState {
   checks: SessionCheck[];
   findings: Finding[];
   hotswap?: {plan: string; steps: Array<Record<string, unknown>>; restored?: boolean; error?: string};
+  /** Install root resolved from the hotswap plan; on-demand probes expand ${INSTALL_ROOT} from it. */
+  installRoot?: string;
   agent?: {command: string; exitCode: number; timedOut: boolean; transcript: string; lastMessage: string};
   verdict?: string;
   summary?: string;
@@ -115,7 +117,10 @@ export class JobRegistry {
 
   async check(jobID: string, check: SessionCheck): Promise<SessionCheck[]> {
     const job = this.get(jobID);
-    if (job.status !== 'running') throw new Error('job is not running');
+    // 'finishing' is still an active job: post-agent probes and the final
+    // fingerprint run after the agent submitted its verdict but before the
+    // host publishes the terminal status.
+    if (job.status !== 'running' && job.status !== 'finishing') throw new Error('job is not running');
     const existing = job.checks.findIndex(item => item.id === check.id);
     const next = {...check, updated_at: new Date().toISOString()};
     if (existing >= 0) job.checks[existing] = next; else job.checks.push(next);

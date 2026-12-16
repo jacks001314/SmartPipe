@@ -315,9 +315,9 @@ export function ProjectsPage({ notify }: { notify: Notify }) {
             <div className="card-title">项目列表</div>
             <div className="card-sub">GitHub 地址、默认分支与蓝信群绑定</div>
           </div>
-          <div style={{ display: "flex", gap: 8 }}>
+          <div className="card-head-actions">
             <input
-              className="field"
+              className="card-search"
               style={{ border: "1px solid var(--line)", borderRadius: 8, padding: "7px 10px", fontSize: 12.5 }}
               placeholder="搜索项目或仓库"
               value={query}

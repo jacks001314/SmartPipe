@@ -30,6 +30,9 @@ const (
 	MaxEngineInputs      = 16
 	MaxEngineStories     = 32
 	MaxEngineEnv         = 32
+	MaxEngineProbes      = 32
+	MinProbeTimeoutMS    = 100
+	MaxProbeTimeoutMS    = 600_000
 	MaxSessionFindings   = 128
 	MaxFindingEvidence   = 16
 	MaxEngineInputTarget = 96
@@ -40,6 +43,7 @@ const (
 var sessionKinds = map[string]bool{"story": true, "bug": true, "explore": true, "hotswap": true, "gate": true}
 var eventKindPattern = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,31}$`)
 var windowsAbsPath = regexp.MustCompile(`^[a-zA-Z]:[\\/]`)
+var probeIDPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,63}$`)
 
 const (
 	SessionModeStory   = "story"
@@ -87,15 +91,120 @@ type EngineAgent struct {
 	Env            map[string]string `json:"env,omitempty"`
 }
 
+// ProbeExpect is an exact condition, never a score. A probe passes only when
+// every field that is set holds for the observation.
+type ProbeExpect struct {
+	ExitCode []int           `json:"exit_code,omitempty"`
+	Status   []int           `json:"status,omitempty"`
+	JSONPath string          `json:"json_path,omitempty"`
+	Equals   json.RawMessage `json:"equals,omitempty"`
+	Matches  string          `json:"matches,omitempty"`
+	Contains string          `json:"contains,omitempty"`
+	AtLeast  *int            `json:"at_least,omitempty"`
+	Exists   *bool           `json:"exists,omitempty"`
+}
+
+// EngineProbe is one deterministic step the runner executes itself, before,
+// after or beside the agent. A failing probe with required=false is recorded
+// but does not block the job.
+type EngineProbe struct {
+	ID        string       `json:"id"`
+	Title     string       `json:"title,omitempty"`
+	Kind      string       `json:"kind"`
+	RunWhen   string       `json:"run_when,omitempty"`
+	TimeoutMS int          `json:"timeout_ms,omitempty"`
+	Required  *bool        `json:"required,omitempty"`
+	Check     string       `json:"check,omitempty"`
+	Expect    *ProbeExpect `json:"expect,omitempty"`
+	Shell     *ProbeShell  `json:"shell,omitempty"`
+	HTTP      *ProbeHTTP   `json:"http,omitempty"`
+	FS        *ProbeFS     `json:"fs,omitempty"`
+	UI        *ProbeUI     `json:"ui,omitempty"`
+}
+
+// EngineRepro makes a bug run prove the defect before the agent may fix it.
+// The probe must fail; if it passes, the bug was never reproduced.
+type EngineRepro struct {
+	ProbeID string `json:"probe_id"`
+}
+
+type ProbeShell struct {
+	Executable string            `json:"executable"`
+	Args       []string          `json:"args,omitempty"`
+	Cwd        string            `json:"cwd,omitempty"`
+	Env        map[string]string `json:"env,omitempty"`
+}
+
+type ProbeHTTP struct {
+	URL     string            `json:"url"`
+	Method  string            `json:"method,omitempty"`
+	Headers map[string]string `json:"headers,omitempty"`
+	Body    string            `json:"body,omitempty"`
+}
+
+type ProbeFS struct {
+	Path string `json:"path"`
+}
+
+type ProbeUI struct {
+	Title      string `json:"title,omitempty"`
+	FullScreen bool   `json:"full_screen,omitempty"`
+}
+
+// EngineGateBaseline names a method-manifest file inside an uploaded input.
+type EngineGateBaseline struct {
+	Input string `json:"input"`
+	Path  string `json:"path"`
+}
+
+// EngineGateNegative describes a deliberately malformed call sent to the live
+// endpoint; the body template substitutes ${METHOD}.
+type EngineGateNegative struct {
+	URL        string            `json:"url"`
+	Method     string            `json:"method,omitempty"`
+	Headers    map[string]string `json:"headers,omitempty"`
+	Body       string            `json:"body,omitempty"`
+	Expect     *ProbeExpect      `json:"expect,omitempty"`
+	TimeoutMS  int               `json:"timeout_ms,omitempty"`
+	MaxMethods int               `json:"max_methods,omitempty"`
+}
+
+// EngineGate is the deterministic contract-matrix path: it compares a baseline
+// manifest with the current build and never starts the agent.
+type EngineGate struct {
+	Baseline      EngineGateBaseline  `json:"baseline"`
+	CurrentProbe  string              `json:"current_probe,omitempty"`
+	Current       *EngineGateBaseline `json:"current,omitempty"`
+	Negative      *EngineGateNegative `json:"negative,omitempty"`
+	FailOnRemoved *bool               `json:"fail_on_removed,omitempty"`
+	FailOnChanged *bool               `json:"fail_on_changed,omitempty"`
+}
+
 // EngineSpec is the engine-facing half of a session. Legacy sessions leave it
 // nil and keep using the remote command proxy.
 type EngineSpec struct {
-	Inputs  []EngineInput     `json:"inputs,omitempty"`
-	Stories []EngineStory     `json:"stories,omitempty"`
-	Hotswap *HotswapSpec      `json:"hotswap,omitempty"`
-	Agent   EngineAgent       `json:"agent,omitempty"`
-	Env     map[string]string `json:"env,omitempty"`
-	Workdir string            `json:"workdir,omitempty"`
+	Inputs  []EngineInput `json:"inputs,omitempty"`
+	Stories []EngineStory `json:"stories,omitempty"`
+	Hotswap *HotswapSpec  `json:"hotswap,omitempty"`
+	Agent   EngineAgent   `json:"agent,omitempty"`
+	Probes  []EngineProbe `json:"probes,omitempty"`
+	Gate    *EngineGate   `json:"gate,omitempty"`
+	Repro   *EngineRepro  `json:"repro,omitempty"`
+	// NeedsDesktop defaults to true. A headless session (contract gate, file
+	// comparison) may share a runner with a desktop session when their
+	// declared resources do not overlap.
+	NeedsDesktop *bool             `json:"needs_desktop,omitempty"`
+	Desktop      *DesktopResources `json:"desktop,omitempty"`
+	Env          map[string]string `json:"env,omitempty"`
+	Workdir      string            `json:"workdir,omitempty"`
+}
+
+// DesktopResources are the machine assets a session occupies while it runs.
+// The scheduler compares them before leasing a second slot on the same runner.
+type DesktopResources struct {
+	InstallRoot string `json:"install_root,omitempty"`
+	CDPPort     int    `json:"cdp_port,omitempty"`
+	Mutex       string `json:"mutex,omitempty"`
 }
 
 // Finding is one defect observed by the test agent. Only a blocker prevents a
@@ -195,6 +304,7 @@ type SessionLease struct {
 	SessionID  string    `json:"session_id"`
 	MachineID  string    `json:"machine_id"`
 	Generation int64     `json:"generation"`
+	Slot       int       `json:"slot"`
 	ExpiresAt  time.Time `json:"expires_at"`
 	Deadline   time.Time `json:"deadline"`
 	Session    *Session  `json:"session"`
@@ -219,6 +329,9 @@ func (s SessionSpec) Validate() error {
 	}
 	if !sessionKinds[mode] {
 		return fmt.Errorf("%w: mode must be story, bug, explore, hotswap or gate", ErrInvalid)
+	}
+	if s.Engine != nil && s.Engine.Repro != nil && mode != SessionModeBug {
+		return fmt.Errorf("%w: engine.repro is only valid for bug mode", ErrInvalid)
 	}
 	if strings.TrimSpace(s.Platform) == "" {
 		return fmt.Errorf("%w: platform is required", ErrInvalid)
@@ -268,6 +381,15 @@ func (s SessionSpec) Validate() error {
 		if err := s.Engine.validate(); err != nil {
 			return err
 		}
+		probes := map[string]bool{}
+		for _, probe := range s.Engine.Probes {
+			probes[probe.ID] = true
+		}
+		for _, event := range s.Events {
+			if event.ProbeID != "" && !probes[event.ProbeID] {
+				return fmt.Errorf("%w: event %q references unknown probe %q", ErrInvalid, event.ID, event.ProbeID)
+			}
+		}
 	}
 	return nil
 }
@@ -298,6 +420,41 @@ func (s SessionSpec) Normalize() SessionSpec {
 		}
 	}
 	return s
+}
+
+// NeedsDesktop reports whether the session drives the desktop. Headless jobs
+// may share a runner with a desktop job when their resources do not overlap.
+func (s SessionSpec) NeedsDesktop() bool {
+	if s.Engine == nil || s.Engine.NeedsDesktop == nil {
+		return true
+	}
+	return *s.Engine.NeedsDesktop
+}
+
+// DesktopResources returns the declared assets, or an empty set for legacy
+// sessions that only knew the single-slot model.
+func (s SessionSpec) DesktopResources() DesktopResources {
+	if s.Engine == nil || s.Engine.Desktop == nil {
+		return DesktopResources{}
+	}
+	return *s.Engine.Desktop
+}
+
+// ConflictsWith is the scheduler's only concurrency rule: two desktop jobs never
+// share a runner, and any two jobs sharing an install root, CDP port or mutex
+// must be serialised. Two headless jobs without resources may run together.
+func (s SessionSpec) ConflictsWith(other SessionSpec) bool {
+	left, right := s.DesktopResources(), other.DesktopResources()
+	if left.InstallRoot != "" && strings.EqualFold(left.InstallRoot, right.InstallRoot) {
+		return true
+	}
+	if left.CDPPort != 0 && left.CDPPort == right.CDPPort {
+		return true
+	}
+	if left.Mutex != "" && left.Mutex == right.Mutex {
+		return true
+	}
+	return s.NeedsDesktop() && other.NeedsDesktop()
 }
 
 var engineInputKind = map[string]bool{"workspace": true, "artifacts": true, "stories": true, "hotswap": true, "file": true}
@@ -365,6 +522,38 @@ func (e EngineSpec) validate() error {
 	if e.Agent.Sandbox != "" && !agentSandbox[e.Agent.Sandbox] {
 		return fmt.Errorf("%w: unsupported agent sandbox", ErrInvalid)
 	}
+	if e.Desktop != nil {
+		if len(e.Desktop.InstallRoot) > 512 || strings.ContainsAny(e.Desktop.InstallRoot, "\x00\n\r") {
+			return fmt.Errorf("%w: invalid desktop install_root", ErrInvalid)
+		}
+		if e.Desktop.CDPPort != 0 && (e.Desktop.CDPPort < 1 || e.Desktop.CDPPort > 65535) {
+			return fmt.Errorf("%w: desktop cdp_port must be 1..65535", ErrInvalid)
+		}
+		if !engineInputNamePattern.MatchString(e.Desktop.Mutex) && e.Desktop.Mutex != "" {
+			return fmt.Errorf("%w: desktop mutex must be a short lowercase name", ErrInvalid)
+		}
+	}
+	if e.Repro != nil {
+		if !probeIDPattern.MatchString(e.Repro.ProbeID) {
+			return fmt.Errorf("%w: repro probe id is invalid", ErrInvalid)
+		}
+		var repro *EngineProbe
+		for i := range e.Probes {
+			if e.Probes[i].ID == e.Repro.ProbeID {
+				repro = &e.Probes[i]
+				break
+			}
+		}
+		if repro == nil {
+			return fmt.Errorf("%w: repro probe %q is not declared", ErrInvalid, e.Repro.ProbeID)
+		}
+		if repro.RunWhen != "before_agent" {
+			return fmt.Errorf("%w: repro probe must run before the agent", ErrInvalid)
+		}
+		if repro.Check != "" {
+			return fmt.Errorf("%w: repro probe must not record a check", ErrInvalid)
+		}
+	}
 	if e.Agent.TimeoutSeconds != 0 && (e.Agent.TimeoutSeconds < MinSessionTimeout || e.Agent.TimeoutSeconds > MaxSessionTimeout) {
 		return fmt.Errorf("%w: agent timeout out of range", ErrInvalid)
 	}
@@ -386,8 +575,150 @@ func (e EngineSpec) validate() error {
 			}
 		}
 	}
+	if err := e.validateProbes(); err != nil {
+		return err
+	}
+	if e.Gate != nil {
+		if err := e.validateGate(names); err != nil {
+			return err
+		}
+	}
 	return nil
 }
+
+// validateGate mirrors the engine-side gate checks so a broken matrix is
+// rejected at scheduling time instead of blocking a machine later.
+func (e EngineSpec) validateGate(inputs map[string]bool) error {
+	gate := e.Gate
+	if !inputs[gate.Baseline.Input] {
+		return fmt.Errorf("%w: gate baseline references unknown input", ErrInvalid)
+	}
+	if !safeRelativePath(gate.Baseline.Path) || len(gate.Baseline.Path) > 256 {
+		return fmt.Errorf("%w: gate baseline path must be relative", ErrInvalid)
+	}
+	if gate.CurrentProbe == "" && gate.Current == nil {
+		return fmt.Errorf("%w: gate needs current_probe or a current manifest", ErrInvalid)
+	}
+	if gate.CurrentProbe != "" && gate.Current != nil {
+		return fmt.Errorf("%w: gate accepts either current_probe or current", ErrInvalid)
+	}
+	if gate.CurrentProbe != "" {
+		found := false
+		for _, probe := range e.Probes {
+			if probe.ID == gate.CurrentProbe {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return fmt.Errorf("%w: gate current_probe %q is not declared", ErrInvalid, gate.CurrentProbe)
+		}
+	}
+	if gate.Current != nil {
+		if !inputs[gate.Current.Input] {
+			return fmt.Errorf("%w: gate current references unknown input", ErrInvalid)
+		}
+		if !safeRelativePath(gate.Current.Path) || len(gate.Current.Path) > 256 {
+			return fmt.Errorf("%w: gate current path must be relative", ErrInvalid)
+		}
+	}
+	if negative := gate.Negative; negative != nil {
+		if !httpURLPattern.MatchString(negative.URL) {
+			return fmt.Errorf("%w: gate negative url must be http(s)", ErrInvalid)
+		}
+		if negative.TimeoutMS != 0 && (negative.TimeoutMS < MinProbeTimeoutMS || negative.TimeoutMS > MaxProbeTimeoutMS) {
+			return fmt.Errorf("%w: gate negative timeout out of range", ErrInvalid)
+		}
+		if negative.MaxMethods != 0 && (negative.MaxMethods < 1 || negative.MaxMethods > 500) {
+			return fmt.Errorf("%w: gate max_methods must be 1..500", ErrInvalid)
+		}
+		if negative.Expect != nil && negative.Expect.empty() {
+			return fmt.Errorf("%w: gate negative expect must not be empty", ErrInvalid)
+		}
+		if len(negative.Body) > 1<<20 {
+			return fmt.Errorf("%w: gate negative body is too large", ErrInvalid)
+		}
+		for key, value := range negative.Headers {
+			if len(key) > 128 || len(value) > 4096 {
+				return fmt.Errorf("%w: gate negative header is too large", ErrInvalid)
+			}
+		}
+	}
+	return nil
+}
+
+var probeKinds = map[string]bool{"shell": true, "http": true, "fs": true, "ui": true}
+var probeRunWhen = map[string]bool{"": true, "before_agent": true, "on_demand": true, "after_agent": true}
+
+// validateProbes enforces the same rules as the engine-side
+// validateEngineSpec, so a bad probe is rejected before it reaches a machine.
+func (e EngineSpec) validateProbes() error {
+	if len(e.Probes) > MaxEngineProbes {
+		return fmt.Errorf("%w: too many probes", ErrInvalid)
+	}
+	seen := map[string]bool{}
+	for _, probe := range e.Probes {
+		if !probeIDPattern.MatchString(probe.ID) || seen[probe.ID] {
+			return fmt.Errorf("%w: invalid or duplicate probe id %q", ErrInvalid, probe.ID)
+		}
+		seen[probe.ID] = true
+		if !probeKinds[probe.Kind] {
+			return fmt.Errorf("%w: probe %s has unsupported kind %q", ErrInvalid, probe.ID, probe.Kind)
+		}
+		if !probeRunWhen[probe.RunWhen] {
+			return fmt.Errorf("%w: probe %s run_when must be before_agent, on_demand or after_agent", ErrInvalid, probe.ID)
+		}
+		if probe.TimeoutMS != 0 && (probe.TimeoutMS < MinProbeTimeoutMS || probe.TimeoutMS > MaxProbeTimeoutMS) {
+			return fmt.Errorf("%w: probe %s timeout_ms must be %d..%d", ErrInvalid, probe.ID, MinProbeTimeoutMS, MaxProbeTimeoutMS)
+		}
+		if probe.Check != "" && !validCheckID(probe.Check) {
+			return fmt.Errorf("%w: probe %s has invalid check id", ErrInvalid, probe.ID)
+		}
+		if probe.Expect != nil && probe.Expect.empty() {
+			return fmt.Errorf("%w: probe %s expect must not be empty", ErrInvalid, probe.ID)
+		}
+		switch probe.Kind {
+		case "shell":
+			if probe.Shell == nil || !isAbsolutePath(probe.Shell.Executable) {
+				return fmt.Errorf("%w: probe %s needs an absolute shell executable", ErrInvalid, probe.ID)
+			}
+			if probe.Shell.Cwd != "" && !isAbsolutePath(probe.Shell.Cwd) {
+				return fmt.Errorf("%w: probe %s shell cwd must be absolute", ErrInvalid, probe.ID)
+			}
+			if len(probe.Shell.Args) > 32 {
+				return fmt.Errorf("%w: probe %s has too many arguments", ErrInvalid, probe.ID)
+			}
+			for _, arg := range probe.Shell.Args {
+				if len(arg) > 2048 {
+					return fmt.Errorf("%w: probe %s argument too long", ErrInvalid, probe.ID)
+				}
+			}
+		case "http":
+			if probe.HTTP == nil || !httpURLPattern.MatchString(probe.HTTP.URL) {
+				return fmt.Errorf("%w: probe %s needs an http(s) url", ErrInvalid, probe.ID)
+			}
+		case "fs":
+			if probe.FS == nil || !(safeRelativePath(probe.FS.Path) || isAbsolutePath(probe.FS.Path)) || len(probe.FS.Path) > 512 {
+				return fmt.Errorf("%w: probe %s fs path must be relative to the workspace or an allowed root", ErrInvalid, probe.ID)
+			}
+		}
+	}
+	return nil
+}
+
+func (p ProbeExpect) empty() bool {
+	return len(p.ExitCode) == 0 && len(p.Status) == 0 && p.JSONPath == "" && len(p.Equals) == 0 &&
+		p.Matches == "" && p.Contains == "" && p.AtLeast == nil && p.Exists == nil
+}
+
+func isAbsolutePath(value string) bool {
+	value = strings.TrimSpace(value)
+	return strings.HasPrefix(value, "/") || strings.HasPrefix(value, "\\") || windowsAbsPath.MatchString(value) ||
+		probeRootPlaceholder.MatchString(value)
+}
+
+var httpURLPattern = regexp.MustCompile(`(?i)^https?://`)
+var probeRootPlaceholder = regexp.MustCompile(`(?i)^\$\{(WORKSPACE|JOB_ROOT|INSTALL_ROOT)\}[\\/]`)
 
 var engineInputNamePattern = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,31}$`)
 var envNamePattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]{0,63}$`)
@@ -471,6 +802,12 @@ func evaluateChecks(spec SessionSpec, requested string, checks []SessionCheck) (
 	for _, id := range spec.RequiredChecks {
 		c, ok := byID[id]
 		if ok && c.Status == SessionFail {
+			// BLOCKED means the engine could not establish a valid run
+			// (for example a pre-agent probe failed). A failing probe check is
+			// evidence for that infrastructure block, not a product verdict.
+			if requested == SessionBlocked {
+				return SessionBlocked, nil
+			}
 			return SessionFail, nil
 		}
 		if !ok || c.Status != SessionPass || strings.TrimSpace(c.Evidence) == "" {

@@ -41,9 +41,11 @@ func (s *Store) AppendTestSessionEvents(ctx context.Context, machineID, sessionI
 	}
 	defer tx.Rollback()
 	var id string
-	err = tx.QueryRowContext(ctx, `SELECT id FROM desktop_test_machines
- WHERE id=$1 AND session_id=$2 AND session_generation=$3 AND enabled=TRUE AND lease_until>now() FOR UPDATE`,
-		machineID, sessionID, generation).Scan(&id)
+	err = tx.QueryRowContext(ctx, `SELECT id FROM test_sessions
+ WHERE id=$1 AND machine_id=$2 AND lease_generation=$3 AND status='RUNNING'
+ AND EXISTS(SELECT 1 FROM desktop_test_machine_slots s
+  WHERE s.machine_id=$2 AND s.session_id=$1 AND s.session_generation=$3 AND s.lease_until>now())
+ FOR UPDATE`, sessionID, machineID, generation).Scan(&id)
 	if errors.Is(err, sql.ErrNoRows) {
 		return testlab.ErrState
 	}

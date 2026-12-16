@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { api, ApiError } from "../api";
+import { Pager } from "../components/Pager";
 import type { AuditEntry } from "../types";
 import type { Notify } from "../App";
 
@@ -14,11 +15,18 @@ export function AuditPage({ notify }: { notify: Notify }) {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [prefix, setPrefix] = useState("");
+  const [total, setTotal] = useState(0);
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(25);
 
   const load = useCallback(async () => {
     setLoading(true);
     try {
-      setItems(await api.listAudit(150, prefix.trim()));
+      const result = await api.listAuditPage(pageSize, (page - 1) * pageSize, prefix.trim());
+      setItems(result.items);
+      setTotal(result.total);
+      const pages = Math.max(1, Math.ceil(result.total / pageSize));
+      if (page > pages) setPage(pages);
       setError("");
     } catch (err) {
       setError(err instanceof ApiError ? err.message : "加载审计失败");
@@ -26,9 +34,11 @@ export function AuditPage({ notify }: { notify: Notify }) {
     } finally {
       setLoading(false);
     }
-  }, [prefix, notify]);
+  }, [prefix, notify, page, pageSize]);
 
   useEffect(() => { void load(); }, [load]);
+
+  const pages = Math.max(1, Math.ceil(total / pageSize));
 
   return (
     <>
@@ -44,12 +54,12 @@ export function AuditPage({ notify }: { notify: Notify }) {
         <div className="card-head">
           <div>
             <div className="card-title">最近操作</div>
-            <div className="card-sub">{items.length} 条 · 最新在前</div>
+            <div className="card-sub">{total} 条 · 最新在前</div>
           </div>
-          <div style={{ display: "flex", gap: 8 }}>
+          <div className="card-head-actions">
             <select
               value={prefix}
-              onChange={(e) => setPrefix(e.target.value)}
+              onChange={(e) => { setPrefix(e.target.value); setPage(1); }}
               style={{ border: "1px solid var(--line)", borderRadius: 8, padding: "7px 10px", fontSize: 12.5 }}
             >
               <option value="">全部动作</option>
@@ -77,6 +87,8 @@ export function AuditPage({ notify }: { notify: Notify }) {
               <div className="tiny">在项目或凭据页做一次修改后，这里会出现对应条目。</div>
             </div>
           ) : (
+            <>
+            <div className="table-scroll">
             <table className="table">
               <thead>
                 <tr>
@@ -108,6 +120,13 @@ export function AuditPage({ notify }: { notify: Notify }) {
                 ))}
               </tbody>
             </table>
+            </div>
+            <div style={{ padding: "0 12px 12px" }}>
+              <Pager page={page} pages={pages} total={total} size={pageSize} sizes={[25, 50, 100]}
+                label="审计" onPage={setPage}
+                onSize={(size) => { setPageSize(size); setPage(1); }} />
+            </div>
+            </>
           )}
         </div>
       </div>

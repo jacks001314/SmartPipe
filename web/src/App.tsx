@@ -60,12 +60,27 @@ const META: Record<PageKey, { crumb: string; title: string; sub: string }> = {
 
 export type Notify = (message: string, kind?: "ok" | "error") => void;
 
-// 运行详情是独立页面：hash 形如 #releaseRun/rrun_xxx，刷新和分享都能落回原运行。
-function parseRoute(): { page: PageKey; runId?: string } {
+// 子页面都走 hash，刷新和分享都能落回原位置：
+//   #releaseRun/rrun_xxx
+//   #stories/<storyId>           故事详情
+//   #stories/<storyId>/edit      故事编辑
+//   #stories/session/<sessionId> 测试会话详情
+type Route = { page: PageKey; runId?: string; storyId?: string; storyEdit?: boolean; sessionId?: string };
+
+function parseRoute(): Route {
   const raw = decodeURIComponent(window.location.hash.replace("#", ""));
   if (raw.startsWith("releaseRun/")) {
     const runId = raw.slice("releaseRun/".length).trim();
     if (runId) return { page: "releaseRun", runId };
+  }
+  if (raw.startsWith("stories/")) {
+    const rest = raw.slice("stories/".length);
+    if (rest.startsWith("session/")) {
+      const sessionId = rest.slice("session/".length).trim();
+      if (sessionId) return { page: "stories", sessionId };
+    }
+    const [storyId, action] = rest.split("/");
+    if (storyId?.trim()) return { page: "stories", storyId: storyId.trim(), storyEdit: action === "edit" };
   }
   const legacyRelease = ["release", "releaseV2", "releaseSettings"].includes(raw);
   return { page: (NAV.some((n) => n.key === raw) || legacyRelease ? raw : "projects") as PageKey };
@@ -76,6 +91,9 @@ export function App() {
     return parseRoute().page;
   });
   const [runId, setRunId] = useState<string | undefined>(() => parseRoute().runId);
+  const [storyId, setStoryId] = useState<string | undefined>(() => parseRoute().storyId);
+  const [storyEdit, setStoryEdit] = useState(() => parseRoute().storyEdit ?? false);
+  const [sessionId, setSessionId] = useState<string | undefined>(() => parseRoute().sessionId);
   const [releaseTab, setReleaseTab] = useState<"create" | "runs" | "executors" | "settings">(() =>
     typeof window !== "undefined" && window.location.hash.startsWith("#releaseRun/") ? "runs" : "create");
   const [health, setHealth] = useState<Health | null>(null);
@@ -150,10 +168,44 @@ export function App() {
   }, [refreshHealth]);
 
   useEffect(() => {
-    window.location.hash = page === "releaseRun" && runId ? "releaseRun/" + encodeURIComponent(runId) : page;
-  }, [page, runId]);
+    let hash = page;
+    if (page === "releaseRun" && runId) hash = "releaseRun/" + encodeURIComponent(runId);
+    else if (page === "stories" && sessionId) hash = "stories/session/" + encodeURIComponent(sessionId);
+    else if (page === "stories" && storyId) hash = "stories/" + encodeURIComponent(storyId) + (storyEdit ? "/edit" : "");
+    if (window.location.hash !== "#" + hash) window.location.hash = hash;
+  }, [page, runId, storyId, storyEdit, sessionId]);
+
+  // 浏览器前进/后退直接改 hash，需要把状态同步回来。
+  useEffect(() => {
+    const sync = () => {
+      const next = parseRoute();
+      setPage(next.page);
+      setRunId(next.runId);
+      setStoryId(next.storyId);
+      setStoryEdit(next.storyEdit ?? false);
+      setSessionId(next.sessionId);
+    };
+    window.addEventListener("hashchange", sync);
+    return () => window.removeEventListener("hashchange", sync);
+  }, []);
 
   const meta = META[page];
+  const isPageActive = (key: PageKey) =>
+    page === key || (key === "releaseCenter" && ["release", "releaseV2", "releaseSettings", "releaseRun"].includes(page));
+
+
+  useEffect(() => {
+    window.scrollTo(0, 0);
+  }, [page, runId, storyId, sessionId]);
+
+  // 点侧栏回到模块首页，清掉子页面参数，避免 hash 残留。
+  const go = (next: PageKey) => {
+    setStoryId(undefined);
+    setStoryEdit(false);
+    setSessionId(undefined);
+    if (next !== "releaseRun") setRunId(undefined);
+    setPage(next);
+  };
 
   if (auth === "checking") {
     return <div className="login-shell"><div className="login-checking">正在检查登录状态…</div></div>;
@@ -188,8 +240,10 @@ export function App() {
             {CONFIG_NAV.map((item) => (
               <button
                 key={item.key}
-                className={"nav-item" + ((page === item.key || (item.key === "releaseCenter" && ["release", "releaseV2", "releaseSettings", "releaseRun"].includes(page))) ? " active" : "")}
-                onClick={() => setPage(item.key)}
+                className={"nav-item" + (isPageActive(item.key) ? " active" : "")}
+                onClick={() => go(item.key)}
+                aria-current={isPageActive(item.key) ? "page" : undefined}
+                title={item.label}
               >
                 <span className="nav-icon">{item.icon}</span>
                 {item.label}
@@ -201,8 +255,10 @@ export function App() {
             {OPS_NAV.map((item) => (
               <button
                 key={item.key}
-                className={"nav-item" + (page === item.key ? " active" : "")}
-                onClick={() => setPage(item.key)}
+                className={"nav-item" + (isPageActive(item.key) ? " active" : "")}
+                onClick={() => go(item.key)}
+                aria-current={isPageActive(item.key) ? "page" : undefined}
+                title={item.label}
               >
                 <span className="nav-icon">{item.icon}</span>
                 {item.label}
@@ -256,7 +312,19 @@ export function App() {
           {page === "lanxin" && <LanxinPage notify={notify} />}
           {page === "scheduler" && <SchedulerPage notify={notify} />}
           {page === "testlab" && <TestLabPage notify={notify} />}
-          {page === "stories" && <TestStoriesPage notify={notify} />}
+          {page === "stories" && (
+            <TestStoriesPage
+              notify={notify}
+              storyId={storyId}
+              storyEdit={storyEdit}
+              sessionId={sessionId}
+              onOpenStory={(id) => { setSessionId(undefined); setStoryId(id); setStoryEdit(false); }}
+              onEditStory={(id) => { setSessionId(undefined); setStoryId(id); setStoryEdit(true); }}
+              onNewStory={(kind) => { setSessionId(undefined); setStoryId(kind === "bug" ? "new-bug" : "new"); setStoryEdit(true); }}
+              onOpenSession={(id) => { setStoryId(undefined); setStoryEdit(false); setSessionId(id); }}
+              onBack={() => { setStoryId(undefined); setStoryEdit(false); setSessionId(undefined); }}
+            />
+          )}
           {page === "verify" && <VerificationPage notify={notify} />}
           {(page === "releaseCenter" || page === "releaseRun" || page === "release" || page === "releaseV2" || page === "releaseSettings") && (
             <ReleaseCenterPage
@@ -272,14 +340,24 @@ export function App() {
         </div>
       </main>
 
-      <div className={"modal-backdrop" + (tokenOpen ? " open" : "")}>
-        <div className="modal" style={{ width: "min(520px, 100%)" }}>
+      {tokenOpen && (<div className="modal-backdrop open">
+        <form
+          className="modal"
+          style={{ width: "min(520px, 100%)" }}
+          onSubmit={(e) => {
+            e.preventDefault();
+            setToken(tokenDraft);
+            setTokenOpen(false);
+            notify("令牌已保存（仅本机）");
+            void refreshHealth();
+          }}
+        >
           <div className="modal-head">
             <div>
               <div className="modal-title">管理员令牌</div>
               <div className="modal-sub">对应服务端 SMARTPIPE_ADMIN_TOKEN；仅保存在本机浏览器。</div>
             </div>
-            <button className="icon-btn" onClick={() => setTokenOpen(false)}>✕</button>
+            <button type="button" className="icon-btn" aria-label="关闭管理员令牌" onClick={() => setTokenOpen(false)}>✕</button>
           </div>
           <div className="modal-body">
             <div className="field full">
@@ -295,22 +373,12 @@ export function App() {
           <div className="modal-foot">
             <div className="tiny">令牌只保存在本机浏览器，不会写入日志。</div>
             <div>
-              <button className="btn" onClick={() => setTokenOpen(false)}>取消</button>{" "}
-              <button
-                className="btn primary"
-                onClick={() => {
-                  setToken(tokenDraft);
-                  setTokenOpen(false);
-                  notify("令牌已保存（仅本机）");
-                  void refreshHealth();
-                }}
-              >
-                保存
-              </button>
+              <button type="button" className="btn" onClick={() => setTokenOpen(false)}>取消</button>{" "}
+              <button className="btn primary" type="submit">保存</button>
             </div>
           </div>
-        </div>
-      </div>
+        </form>
+      </div>)}
 
       <div className={"toast" + (toast ? " show" : "") + (toast?.kind === "error" ? " error" : "")}>
         {toast?.message}

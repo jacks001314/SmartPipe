@@ -34,10 +34,13 @@ VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb,$8)`,
 	return nil
 }
 
-// ListAudit 返回最近的审计记录，可选按 action 前缀过滤。
-func (s *Store) ListAudit(ctx context.Context, limit int, actionPrefix string) ([]AuditEntry, error) {
+// ListAudit 返回最近的审计记录，可选按 action 前缀过滤并分页。
+func (s *Store) ListAudit(ctx context.Context, limit, offset int, actionPrefix string) ([]AuditEntry, error) {
 	if limit <= 0 || limit > 500 {
 		limit = 100
+	}
+	if offset < 0 {
+		offset = 0
 	}
 	var (
 		rows *sql.Rows
@@ -46,11 +49,12 @@ func (s *Store) ListAudit(ctx context.Context, limit int, actionPrefix string) (
 	if actionPrefix == "" {
 		rows, err = s.db.QueryContext(ctx, `
 SELECT id, at, actor, action, target_type, target_id, project_id, result, detail, trace_id
-  FROM audit_log ORDER BY at DESC, id DESC LIMIT $1`, limit)
+  FROM audit_log ORDER BY at DESC, id DESC LIMIT $1 OFFSET $2`, limit, offset)
 	} else {
 		rows, err = s.db.QueryContext(ctx, `
 SELECT id, at, actor, action, target_type, target_id, project_id, result, detail, trace_id
-  FROM audit_log WHERE action LIKE $2 ORDER BY at DESC, id DESC LIMIT $1`, limit, strings.ReplaceAll(actionPrefix, "*", "%")+"%")
+  FROM audit_log WHERE action LIKE $2 ORDER BY at DESC, id DESC LIMIT $1 OFFSET $3`,
+			limit, strings.ReplaceAll(actionPrefix, "*", "%")+"%", offset)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("store: list audit: %w", err)
@@ -79,4 +83,23 @@ SELECT id, at, actor, action, target_type, target_id, project_id, result, detail
 		out = append(out, e)
 	}
 	return out, rows.Err()
+}
+
+// CountAudit 返回与 ListAudit 相同过滤条件下的总条数，供分页器使用。
+func (s *Store) CountAudit(ctx context.Context, actionPrefix string) (int, error) {
+	var (
+		total int
+		err   error
+	)
+	if actionPrefix == "" {
+		err = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM audit_log`).Scan(&total)
+	} else {
+		err = s.db.QueryRowContext(ctx,
+			`SELECT COUNT(*) FROM audit_log WHERE action LIKE $1`,
+			strings.ReplaceAll(actionPrefix, "*", "%")+"%").Scan(&total)
+	}
+	if err != nil {
+		return 0, fmt.Errorf("store: count audit: %w", err)
+	}
+	return total, nil
 }

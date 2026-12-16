@@ -188,7 +188,7 @@ func TestAuditAppendAndList(t *testing.T) {
 			t.Fatalf("append: %v", err)
 		}
 	}
-	entries, err := s.ListAudit(ctx, 10, "project")
+	entries, err := s.ListAudit(ctx, 10, 0, "project")
 	if err != nil {
 		t.Fatalf("list: %v", err)
 	}
@@ -197,6 +197,20 @@ func TestAuditAppendAndList(t *testing.T) {
 	}
 	if entries[0].At.Before(entries[2].At) {
 		t.Fatal("audit not sorted newest first")
+	}
+	total, err := s.CountAudit(ctx, "project")
+	if err != nil {
+		t.Fatalf("count: %v", err)
+	}
+	if total != 3 {
+		t.Fatalf("expected 3 total entries, got %d", total)
+	}
+	page, err := s.ListAudit(ctx, 1, 2, "project")
+	if err != nil {
+		t.Fatalf("list offset: %v", err)
+	}
+	if len(page) != 1 || page[0].ID != entries[2].ID {
+		t.Fatalf("offset page mismatch: got %d rows", len(page))
 	}
 	if entries[0].TraceID == "" {
 		t.Log("trace id empty (allowed for manual append)")

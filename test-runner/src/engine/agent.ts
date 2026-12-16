@@ -19,6 +19,8 @@ export interface AgentRunOptions {
   env?: Record<string, string>;
   log?: (message: string) => void;
   onLine?: (line: string) => void;
+  /** Registers the agent process with the job ledger. */
+  onSpawn?: (pid: number, command: string) => void;
 }
 
 export interface AgentRunResult {
@@ -136,6 +138,7 @@ export async function runAgent(options: AgentRunOptions): Promise<AgentRunResult
   options.log?.('starting agent: ' + command + ' (cwd ' + options.workspace + ')');
   const output = createWriteStream(transcript, {flags: 'a'});
   const child = spawn(command, args, {cwd: options.workspace, env, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe']});
+  if (child.pid) options.onSpawn?.(child.pid, command);
   let timedOut = false;
   const timer = setTimeout(() => {
     timedOut = true;

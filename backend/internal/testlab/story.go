@@ -26,6 +26,9 @@ type StoryEvent struct {
 	TriggerKind string `json:"trigger_kind,omitempty"`
 	Method      string `json:"method"`
 	Expected    string `json:"expected,omitempty"`
+	// ProbeID links the event to an engine probe that decides the method's
+	// result deterministically. Empty keeps the legacy "agent decides" path.
+	ProbeID string `json:"probe_id,omitempty"`
 }
 
 var storyTriggerKinds = map[string]bool{"": true, "ui": true, "shell": true, "http": true, "manual": true}
@@ -62,6 +65,9 @@ func ValidateEvents(events []StoryEvent) error {
 		if len(event.Trigger) > 4000 || len(event.Expected) > 4000 {
 			return fmt.Errorf("%w: event trigger/expected is limited to 4000 bytes", ErrInvalid)
 		}
+		if event.ProbeID != "" && !probeIDPattern.MatchString(event.ProbeID) {
+			return fmt.Errorf("%w: invalid event probe_id %q", ErrInvalid, event.ProbeID)
+		}
 	}
 	return nil
 }
@@ -69,20 +75,24 @@ func ValidateEvents(events []StoryEvent) error {
 // Story is an editable Markdown test case owned by a project. It is the
 // authoring surface; a run copies its body into an immutable SessionSpec.
 type Story struct {
-	ID             string       `json:"id"`
-	ProjectID      string       `json:"project_id"`
-	Slug           string       `json:"slug"`
-	Title          string       `json:"title"`
-	Body           string       `json:"body"`
-	Mode           string       `json:"mode"`
-	Environment    string       `json:"environment"`
-	Platform       string       `json:"platform"`
-	RequiredChecks []string     `json:"required_checks"`
-	Tags           []string     `json:"tags"`
-	Events         []StoryEvent `json:"events"`
-	TimeoutSeconds int          `json:"timeout_seconds"`
-	CreatedAt      string       `json:"created_at,omitempty"`
-	UpdatedAt      string       `json:"updated_at,omitempty"`
+	ID             string        `json:"id"`
+	ProjectID      string        `json:"project_id"`
+	Slug           string        `json:"slug"`
+	Title          string        `json:"title"`
+	Body           string        `json:"body"`
+	Mode           string        `json:"mode"`
+	Environment    string        `json:"environment"`
+	Platform       string        `json:"platform"`
+	RequiredChecks []string      `json:"required_checks"`
+	Tags           []string      `json:"tags"`
+	Events         []StoryEvent  `json:"events"`
+	Probes         []EngineProbe `json:"probes"`
+	// ReproProbeID marks the probe that must fail before the agent starts. A
+	// bug run that cannot reproduce its defect is BLOCKED, not FAIL.
+	ReproProbeID   string `json:"repro_probe_id,omitempty"`
+	TimeoutSeconds int    `json:"timeout_seconds"`
+	CreatedAt      string `json:"created_at,omitempty"`
+	UpdatedAt      string `json:"updated_at,omitempty"`
 }
 
 func (s Story) Validate() error {
@@ -126,6 +136,42 @@ func (s Story) Validate() error {
 	if err := ValidateEvents(s.Events); err != nil {
 		return err
 	}
+	if err := (EngineSpec{Probes: s.Probes}).validateProbes(); err != nil {
+		return err
+	}
+	probeIDs := map[string]bool{}
+	for _, probe := range s.Probes {
+		probeIDs[probe.ID] = true
+	}
+	for _, event := range s.Events {
+		if event.ProbeID != "" && !probeIDs[event.ProbeID] {
+			return fmt.Errorf("%w: event %q references unknown probe %q", ErrInvalid, event.ID, event.ProbeID)
+		}
+	}
+	if s.ReproProbeID != "" {
+		if s.Mode != SessionModeBug {
+			return fmt.Errorf("%w: repro_probe_id is only valid for bug stories", ErrInvalid)
+		}
+		if !probeIDPattern.MatchString(s.ReproProbeID) {
+			return fmt.Errorf("%w: invalid repro probe id %q", ErrInvalid, s.ReproProbeID)
+		}
+		var repro *EngineProbe
+		for i := range s.Probes {
+			if s.Probes[i].ID == s.ReproProbeID {
+				repro = &s.Probes[i]
+				break
+			}
+		}
+		if repro == nil {
+			return fmt.Errorf("%w: repro probe %q is not declared", ErrInvalid, s.ReproProbeID)
+		}
+		if repro.RunWhen != "before_agent" {
+			return fmt.Errorf("%w: repro probe must run before the agent", ErrInvalid)
+		}
+		if repro.Check != "" {
+			return fmt.Errorf("%w: repro probe must not record a check", ErrInvalid)
+		}
+	}
 	if s.TimeoutSeconds == 0 {
 		s.TimeoutSeconds = 30 * 60
 	}
@@ -138,6 +184,7 @@ func (s Story) Validate() error {
 // ParsedStory is the result of importing a Markdown file.
 type ParsedStory struct {
 	Slug           string
+	SlugFromHeader bool
 	Title          string
 	Body           string
 	Mode           string
@@ -146,6 +193,7 @@ type ParsedStory struct {
 	RequiredChecks []string
 	Tags           []string
 	Events         []StoryEvent
+	ReproProbeID   string
 	TimeoutSeconds int
 }
 
@@ -234,6 +282,7 @@ func parseStoryHeader(header string, out *ParsedStory) {
 		switch key {
 		case "id", "slug":
 			out.Slug = unquoteYAML(value)
+			out.SlugFromHeader = true
 		case "title":
 			out.Title = unquoteYAML(value)
 		case "mode":
@@ -244,6 +293,8 @@ func parseStoryHeader(header string, out *ParsedStory) {
 			out.Platform = unquoteYAML(value)
 		case "required_checks":
 			out.RequiredChecks = parseYAMLList(value)
+		case "repro_probe", "repro_probe_id":
+			out.ReproProbeID = unquoteYAML(value)
 		case "tags":
 			out.Tags = parseYAMLList(value)
 		case "timeout_seconds":

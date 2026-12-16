@@ -36,6 +36,12 @@ CREATE INDEX IF NOT EXISTS test_stories_project_idx ON test_stories(project_id,u
 	migrations = append(migrations, migration{version: 61, name: "test_story_events", sql: `
 ALTER TABLE test_stories ADD COLUMN IF NOT EXISTS events JSONB NOT NULL DEFAULT '[]';
 `})
+	migrations = append(migrations, migration{version: 64, name: "test_story_probes", sql: `
+ALTER TABLE test_stories ADD COLUMN IF NOT EXISTS probes JSONB NOT NULL DEFAULT '[]';
+`})
+	migrations = append(migrations, migration{version: 66, name: "test_story_repro_probe", sql: `
+ALTER TABLE test_stories ADD COLUMN IF NOT EXISTS repro_probe_id TEXT NOT NULL DEFAULT '';
+`})
 }
 
 func normalizeStory(story testlab.Story) (testlab.Story, error) {
@@ -60,6 +66,9 @@ func normalizeStory(story testlab.Story) (testlab.Story, error) {
 	if story.Events == nil {
 		story.Events = []testlab.StoryEvent{}
 	}
+	if story.Probes == nil {
+		story.Probes = []testlab.EngineProbe{}
+	}
 	return story, story.Validate()
 }
 
@@ -74,9 +83,10 @@ func (s *Store) CreateTestStory(ctx context.Context, story testlab.Story) (*test
 	checks, _ := json.Marshal(story.RequiredChecks)
 	tags, _ := json.Marshal(story.Tags)
 	events, _ := json.Marshal(story.Events)
-	_, err = s.db.ExecContext(ctx, `INSERT INTO test_stories(id,project_id,slug,title,body,mode,environment,platform,required_checks,tags,timeout_seconds,events)
- VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`, story.ID, story.ProjectID, story.Slug, story.Title, story.Body,
-		story.Mode, story.Environment, story.Platform, checks, tags, story.TimeoutSeconds, events)
+	probes, _ := json.Marshal(story.Probes)
+	_, err = s.db.ExecContext(ctx, `INSERT INTO test_stories(id,project_id,slug,title,body,mode,environment,platform,required_checks,tags,timeout_seconds,events,probes,repro_probe_id)
+ VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)`, story.ID, story.ProjectID, story.Slug, story.Title, story.Body,
+		story.Mode, story.Environment, story.Platform, checks, tags, story.TimeoutSeconds, events, probes, story.ReproProbeID)
 	if err != nil {
 		var pgErr *pgconn.PgError
 		if errors.As(err, &pgErr) && pgErr.Code == "23505" {
@@ -99,13 +109,15 @@ func (s *Store) UpsertImportedTestStory(ctx context.Context, story testlab.Story
 	checks, _ := json.Marshal(story.RequiredChecks)
 	tags, _ := json.Marshal(story.Tags)
 	events, _ := json.Marshal(story.Events)
-	err = s.db.QueryRowContext(ctx, `INSERT INTO test_stories(id,project_id,slug,title,body,mode,environment,platform,required_checks,tags,timeout_seconds,events)
- VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
+	probes, _ := json.Marshal(story.Probes)
+	err = s.db.QueryRowContext(ctx, `INSERT INTO test_stories(id,project_id,slug,title,body,mode,environment,platform,required_checks,tags,timeout_seconds,events,probes,repro_probe_id)
+ VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
  ON CONFLICT(project_id,slug) DO UPDATE SET title=EXCLUDED.title,body=EXCLUDED.body,mode=EXCLUDED.mode,
   environment=EXCLUDED.environment,platform=EXCLUDED.platform,required_checks=EXCLUDED.required_checks,
-  tags=EXCLUDED.tags,timeout_seconds=EXCLUDED.timeout_seconds,events=EXCLUDED.events,updated_at=now()
+  tags=EXCLUDED.tags,timeout_seconds=EXCLUDED.timeout_seconds,events=EXCLUDED.events,probes=EXCLUDED.probes,
+  repro_probe_id=EXCLUDED.repro_probe_id,updated_at=now()
  RETURNING id`, story.ID, story.ProjectID, story.Slug, story.Title, story.Body, story.Mode, story.Environment,
-		story.Platform, checks, tags, story.TimeoutSeconds, events).Scan(&story.ID)
+		story.Platform, checks, tags, story.TimeoutSeconds, events, probes, story.ReproProbeID).Scan(&story.ID)
 	if err != nil {
 		return nil, err
 	}
@@ -120,9 +132,10 @@ func (s *Store) UpdateTestStory(ctx context.Context, story testlab.Story) (*test
 	checks, _ := json.Marshal(story.RequiredChecks)
 	tags, _ := json.Marshal(story.Tags)
 	events, _ := json.Marshal(story.Events)
+	probes, _ := json.Marshal(story.Probes)
 	res, err := s.db.ExecContext(ctx, `UPDATE test_stories SET slug=$2,title=$3,body=$4,mode=$5,environment=$6,
- platform=$7,required_checks=$8,tags=$9,timeout_seconds=$10,events=$11,updated_at=now() WHERE id=$1`,
-		story.ID, story.Slug, story.Title, story.Body, story.Mode, story.Environment, story.Platform, checks, tags, story.TimeoutSeconds, events)
+ platform=$7,required_checks=$8,tags=$9,timeout_seconds=$10,events=$11,probes=$12,repro_probe_id=$13,updated_at=now() WHERE id=$1`,
+		story.ID, story.Slug, story.Title, story.Body, story.Mode, story.Environment, story.Platform, checks, tags, story.TimeoutSeconds, events, probes, story.ReproProbeID)
 	if err != nil {
 		var pgErr *pgconn.PgError
 		if errors.As(err, &pgErr) && pgErr.Code == "23505" {
@@ -139,11 +152,12 @@ func (s *Store) UpdateTestStory(ctx context.Context, story testlab.Story) (*test
 
 func (s *Store) GetTestStory(ctx context.Context, id string) (*testlab.Story, error) {
 	var story testlab.Story
-	var checks, tags, events []byte
+	var checks, tags, events, probes []byte
 	var created, updated sql.NullTime
-	err := s.db.QueryRowContext(ctx, `SELECT id,project_id,slug,title,body,mode,environment,platform,required_checks,tags,timeout_seconds,events,created_at,updated_at
+	err := s.db.QueryRowContext(ctx, `SELECT id,project_id,slug,title,body,mode,environment,platform,required_checks,tags,timeout_seconds,events,probes,repro_probe_id,created_at,updated_at
  FROM test_stories WHERE id=$1`, id).Scan(&story.ID, &story.ProjectID, &story.Slug, &story.Title, &story.Body,
-		&story.Mode, &story.Environment, &story.Platform, &checks, &tags, &story.TimeoutSeconds, &events, &created, &updated)
+		&story.Mode, &story.Environment, &story.Platform, &checks, &tags, &story.TimeoutSeconds, &events, &probes,
+		&story.ReproProbeID, &created, &updated)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -153,6 +167,7 @@ func (s *Store) GetTestStory(ctx context.Context, id string) (*testlab.Story, er
 	_ = json.Unmarshal(checks, &story.RequiredChecks)
 	_ = json.Unmarshal(tags, &story.Tags)
 	_ = json.Unmarshal(events, &story.Events)
+	_ = json.Unmarshal(probes, &story.Probes)
 	if story.RequiredChecks == nil {
 		story.RequiredChecks = []string{}
 	}
@@ -161,6 +176,9 @@ func (s *Store) GetTestStory(ctx context.Context, id string) (*testlab.Story, er
 	}
 	if story.Events == nil {
 		story.Events = []testlab.StoryEvent{}
+	}
+	if story.Probes == nil {
+		story.Probes = []testlab.EngineProbe{}
 	}
 	if created.Valid {
 		story.CreatedAt = created.Time.UTC().Format("2006-01-02T15:04:05Z")
@@ -173,7 +191,7 @@ func (s *Store) GetTestStory(ctx context.Context, id string) (*testlab.Story, er
 
 func (s *Store) ListTestStories(ctx context.Context, projectID, query string) ([]testlab.Story, error) {
 	query = strings.TrimSpace(query)
-	rows, err := s.db.QueryContext(ctx, `SELECT id,project_id,slug,title,body,mode,environment,platform,required_checks,tags,timeout_seconds,events,created_at,updated_at
+	rows, err := s.db.QueryContext(ctx, `SELECT id,project_id,slug,title,body,mode,environment,platform,required_checks,tags,timeout_seconds,events,probes,repro_probe_id,created_at,updated_at
  FROM test_stories WHERE ($1='' OR project_id=$1)
  AND ($2='' OR title ILIKE '%'||$2||'%' OR slug ILIKE '%'||$2||'%')
  ORDER BY updated_at DESC LIMIT 200`, projectID, query)
@@ -184,15 +202,17 @@ func (s *Store) ListTestStories(ctx context.Context, projectID, query string) ([
 	out := []testlab.Story{}
 	for rows.Next() {
 		var story testlab.Story
-		var checks, tags, events []byte
+		var checks, tags, events, probes []byte
 		var created, updated sql.NullTime
 		if err := rows.Scan(&story.ID, &story.ProjectID, &story.Slug, &story.Title, &story.Body, &story.Mode,
-			&story.Environment, &story.Platform, &checks, &tags, &story.TimeoutSeconds, &events, &created, &updated); err != nil {
+			&story.Environment, &story.Platform, &checks, &tags, &story.TimeoutSeconds, &events, &probes,
+			&story.ReproProbeID, &created, &updated); err != nil {
 			return nil, err
 		}
 		_ = json.Unmarshal(checks, &story.RequiredChecks)
 		_ = json.Unmarshal(tags, &story.Tags)
 		_ = json.Unmarshal(events, &story.Events)
+		_ = json.Unmarshal(probes, &story.Probes)
 		if story.RequiredChecks == nil {
 			story.RequiredChecks = []string{}
 		}
@@ -201,6 +221,9 @@ func (s *Store) ListTestStories(ctx context.Context, projectID, query string) ([
 		}
 		if story.Events == nil {
 			story.Events = []testlab.StoryEvent{}
+		}
+		if story.Probes == nil {
+			story.Probes = []testlab.EngineProbe{}
 		}
 		if updated.Valid {
 			story.UpdatedAt = updated.Time.UTC().Format("2006-01-02T15:04:05Z")
