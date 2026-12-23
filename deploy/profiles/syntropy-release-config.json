@@ -32,10 +32,15 @@
         { "role": "node-repl", "kind": "binary", "glob": "desktop_app/apps/desktop/resources/node/artifacts/node-repl-linux-arm64", "os": "linux", "arch": "arm64", "required": true, "destinations": ["update:product"] },
         { "role": "node-repl", "kind": "binary", "glob": "desktop_app/apps/desktop/resources/node/artifacts/node-repl-windows-amd64.exe", "os": "windows", "arch": "amd64", "required": true, "destinations": ["update:product"] },
         { "role": "node-runtime", "kind": "binary", "glob": "desktop_app/apps/desktop/resources/node/artifacts/node-runtime-darwin-amd64", "os": "darwin", "arch": "amd64", "required": true, "destinations": ["update:product"] },
+        { "role": "worker-bootstrap", "kind": "binary", "glob": "desktop_app/apps/desktop/resources/node/artifacts/syntropy-worker-bootstrap-darwin-amd64", "os": "darwin", "arch": "amd64", "required": true, "destinations": ["update:product"] },
         { "role": "node-runtime", "kind": "binary", "glob": "desktop_app/apps/desktop/resources/node/artifacts/node-runtime-darwin-arm64", "os": "darwin", "arch": "arm64", "required": true, "destinations": ["update:product"] },
+        { "role": "worker-bootstrap", "kind": "binary", "glob": "desktop_app/apps/desktop/resources/node/artifacts/syntropy-worker-bootstrap-darwin-arm64", "os": "darwin", "arch": "arm64", "required": true, "destinations": ["update:product"] },
         { "role": "node-runtime", "kind": "binary", "glob": "desktop_app/apps/desktop/resources/node/artifacts/node-runtime-linux-amd64", "os": "linux", "arch": "amd64", "required": true, "destinations": ["update:product"] },
+        { "role": "worker-bootstrap", "kind": "binary", "glob": "desktop_app/apps/desktop/resources/node/artifacts/syntropy-worker-bootstrap-linux-amd64", "os": "linux", "arch": "amd64", "required": true, "destinations": ["update:product"] },
         { "role": "node-runtime", "kind": "binary", "glob": "desktop_app/apps/desktop/resources/node/artifacts/node-runtime-linux-arm64", "os": "linux", "arch": "arm64", "required": true, "destinations": ["update:product"] },
+        { "role": "worker-bootstrap", "kind": "binary", "glob": "desktop_app/apps/desktop/resources/node/artifacts/syntropy-worker-bootstrap-linux-arm64", "os": "linux", "arch": "arm64", "required": true, "destinations": ["update:product"] },
         { "role": "node-runtime", "kind": "binary", "glob": "desktop_app/apps/desktop/resources/node/artifacts/node-runtime-windows-amd64.exe", "os": "windows", "arch": "amd64", "required": true, "destinations": ["update:product"] },
+        { "role": "worker-bootstrap", "kind": "binary", "glob": "desktop_app/apps/desktop/resources/node/artifacts/syntropy-worker-bootstrap-windows-amd64.exe", "os": "windows", "arch": "amd64", "required": true, "destinations": ["update:product"] },
         { "role": "content-templates", "kind": "content", "glob": "desktop_app/dist/update-bundle/content/templates-*.tar.gz", "required": true, "destinations": ["update:content"] },
         { "role": "content-skills", "kind": "content", "glob": "desktop_app/dist/update-bundle/content/skills-*.tar.gz", "required": true, "destinations": ["update:content"] }
       ]
@@ -70,6 +75,7 @@
         "desktop": { "artifactRole": "installer" },
         "mbot": { "artifactRole": "mbot" },
         "nbot": { "artifactRole": "nbot" },
+        "worker-bootstrap": { "artifactRole": "worker-bootstrap" },
         "node-repl": { "artifactRole": "node-repl" },
         "codex": { "artifactRole": "codex" },
         "node-runtime": { "artifactRole": "node-runtime" },

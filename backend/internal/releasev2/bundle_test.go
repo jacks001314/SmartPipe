@@ -255,3 +255,59 @@ func TestBuildUpgradeBundleDerivesContentVersionFromArtifactName(t *testing.T) {
 		t.Fatalf("unversioned content artifact err = %v", err)
 	}
 }
+
+func TestWorkerBundleGateRejectsMissingRequiredSlots(t *testing.T) {
+	run := &Run{ID: "rrun_worker", Version: "1.2.3", BuildVersion: "1.2.3.2026-01-01", Channel: "stable", ResolvedCommit: "0123456789abcdef0123456789abcdef01234567", Status: RunStaged}
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	digest := "sha256:" + strings.Repeat("a", 64)
+	layout := BundleLayout{Product: "product", Slots: map[string]string{
+		"nbot": "nbot", "codex": "codex", "node-repl": "node-repl", "node-runtime": "node-runtime", "worker-bootstrap": "worker-bootstrap",
+	}}
+	makeArtifacts := func(platform string, slots []string) ([]Target, []Artifact) {
+		osName, archName := splitTargetID(platform)
+		target := Target{TargetID: platform, OS: osName, Arch: archName, Required: true, Status: TargetReady}
+		var artifacts []Artifact
+		for i, slot := range slots {
+			artifacts = append(artifacts, Artifact{
+				ID: int64(i + 1), RunID: run.ID, TargetID: platform, Role: slot,
+				Name: slot + "-" + platform + ".bin", OS: osName, Arch: archName, Size: 16, SHA256: digest,
+			})
+		}
+		return []Target{target}, artifacts
+	}
+	for _, platform := range []string{"linux-amd64", "linux-arm64", "windows-amd64"} {
+		all := []string{"nbot", "codex", "node-repl", "node-runtime", "worker-bootstrap"}
+		localLayout := layout
+		if platform == "linux-arm64" {
+			all = []string{"nbot", "node-repl", "node-runtime", "worker-bootstrap"}
+			localLayout.Slots = map[string]string{
+				"nbot": "nbot", "node-repl": "node-repl", "node-runtime": "node-runtime", "worker-bootstrap": "worker-bootstrap",
+			}
+		}
+		targets, artifacts := makeArtifacts(platform, all)
+		if _, _, _, err := BuildUpgradeBundle(run, targets, artifacts, localLayout, now); err != nil {
+			t.Fatalf("complete %s bundle rejected: %v", platform, err)
+		}
+		osName, archName := splitTargetIDPair(platform)
+		for _, omitted := range RequiredWorkerSlots(osName, archName) {
+			var partial []string
+			for _, slot := range all {
+				if slot != omitted {
+					partial = append(partial, slot)
+				}
+			}
+			targets, artifacts := makeArtifacts(platform, partial)
+			if _, _, _, err := BuildUpgradeBundle(run, targets, artifacts, localLayout, now); err == nil {
+				t.Fatalf("%s bundle missing %s was accepted", platform, omitted)
+			}
+		}
+	}
+}
+
+func splitTargetIDPair(platform string) (string, string) {
+	parts := strings.SplitN(platform, "-", 2)
+	if len(parts) != 2 {
+		return platform, ""
+	}
+	return parts[0], parts[1]
+}
