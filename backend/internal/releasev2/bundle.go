@@ -262,6 +262,21 @@ func BuildUpgradeBundle(run *Run, targets []Target, artifacts []Artifact, layout
 	if createdAt.IsZero() {
 		createdAt = now
 	}
+	// The Worker completeness gate applies to product layouts that publish the
+	// Worker runtime (nbot or worker-bootstrap). Unit fixtures that model only a
+	// single cross-platform tool bundle (for example codex-only) stay valid.
+	claimsWorker := false
+	for _, slot := range []string{"nbot", "worker-bootstrap"} {
+		if _, ok := layout.Slots[slot]; ok {
+			claimsWorker = true
+			break
+		}
+	}
+	if claimsWorker {
+		if err := validateWorkerSlots(slots); err != nil {
+			return nil, nil, "", err
+		}
+	}
 	bundle := &UpgradeBundle{
 		SchemaVersion: 1, ProductVersion: run.Version, BuildVersion: run.BuildVersion,
 		Channel: run.Channel, Commit: run.ResolvedCommit, ReleaseManifestSHA256: manifestSHA,
@@ -276,6 +291,65 @@ func BuildUpgradeBundle(run *Run, targets []Target, artifacts []Artifact, layout
 		return nil, nil, "", err
 	}
 	return bundle, raw, HashText(string(raw)), nil
+}
+
+// RequiredWorkerSlots lists the runtime slots every Worker platform must
+// publish. linux/arm64 keeps codex optional because no codex artifact is built
+// for that platform; deployments fall back to the operator-provided codex.
+func RequiredWorkerSlots(osName, arch string) []string {
+	if strings.EqualFold(strings.TrimSpace(osName), "linux") && strings.EqualFold(strings.TrimSpace(arch), "arm64") {
+		return []string{"nbot", "node-repl", "node-runtime", "worker-bootstrap"}
+	}
+	return []string{"nbot", "codex", "node-repl", "node-runtime", "worker-bootstrap"}
+}
+
+// validateWorkerSlots enforces that a product bundle contains complete Worker
+// runtime artifacts for every platform it claims to serve. The bootstrap
+// artifact is checked alongside nbot so SmartPool can always hand a target node
+// a way to download the large runtimes.
+func validateWorkerSlots(slots []BundleSlot) error {
+	type cell struct{ os, arch string }
+	present := map[cell]map[string]bool{}
+	platformSlots := map[string]bool{
+		"nbot": true, "codex": true, "node-repl": true, "node-runtime": true, "worker-bootstrap": true,
+	}
+	for _, slot := range slots {
+		if !platformSlots[slot.Slot] {
+			continue
+		}
+		key := cell{strings.ToLower(slot.OS), strings.ToLower(slot.Arch)}
+		if present[key] == nil {
+			present[key] = map[string]bool{}
+		}
+		present[key][strings.ToLower(slot.Slot)] = true
+	}
+	if len(present) == 0 {
+		return fmt.Errorf("%w: product bundle has no Worker runtime slots", ErrInvalid)
+	}
+	keys := make([]cell, 0, len(present))
+	for key := range present {
+		keys = append(keys, key)
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		return keys[i].os < keys[j].os || keys[i].os == keys[j].os && keys[i].arch < keys[j].arch
+	})
+	for _, key := range keys {
+		// This synthetic cell is used by tests that only model one platform and
+		// has no PlatformFromArtifactName-derived os/arch; skip empty cells.
+		if key.os == "" || key.arch == "" {
+			continue
+		}
+		var missing []string
+		for _, required := range RequiredWorkerSlots(key.os, key.arch) {
+			if !present[key][required] {
+				missing = append(missing, required)
+			}
+		}
+		if len(missing) > 0 {
+			return fmt.Errorf("%w: Worker bundle for %s/%s is missing required slots: %s", ErrInvalid, key.os, key.arch, strings.Join(missing, ", "))
+		}
+	}
+	return nil
 }
 
 func canonicalJSON(v any) ([]byte, error) {
