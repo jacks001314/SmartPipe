@@ -71,6 +71,10 @@ const (
 // 形成每轮一次的无限往返，控制台事件面板会一直刷屏。
 const ErrorRecoveryExhausted = "recovery_exhausted"
 
+// ErrorContentVersionConflict marks a run blocked by a content component
+// that changed bytes without a version bump.
+const ErrorContentVersionConflict = "content_version_conflict"
+
 type TargetStatus string
 
 const (
