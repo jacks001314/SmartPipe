@@ -164,7 +164,10 @@ func (s *Server) stageImport(ctx context.Context, p *principal, args map[string]
 		byID[a.ID] = a
 	}
 	fileCount := 0
-	for _, component := range bundle.Components {
+	for name, component := range bundle.Components {
+		if isRetiredContentComponent(name) {
+			continue
+		}
 		fileCount += len(component.Slots) + len(component.Artifacts)
 	}
 	outcomes := make([]serviceStageOutcome, len(services))
@@ -336,7 +339,9 @@ func bundleCoversArtifacts(bundle releasev2.UpgradeBundle, artifacts []releasev2
 		}
 	}
 	for _, artifact := range artifacts {
-		if artifact.Role == "upgrade_bundle" {
+		if artifact.Role == "upgrade_bundle" || isRetiredContentComponent(artifact.Role) {
+			// Stored historical content artifacts no longer belong to the upgrade
+			// bundle, so they must not force a bundle rebuild on every retry.
 			continue
 		}
 		if !referenced[artifact.ID] {
@@ -378,6 +383,9 @@ func (s *Server) checkVersionConflicts(ctx context.Context, service updateTarget
 	}
 	sort.Strings(names)
 	for _, name := range names {
+		if isRetiredContentComponent(name) {
+			continue
+		}
 		component := bundle.Components[name]
 		rel, err := service.Client.FindRelease(ctx, credential, name, bundle.Channel, component.Version)
 		if errors.Is(err, releasepublish.ErrNotFoundRemote) {
@@ -438,6 +446,9 @@ func (s *Server) stageToService(ctx context.Context, service updateTarget, crede
 	sort.Strings(names)
 	out := &serviceStage{releases: make([]map[string]any, 0, len(names))}
 	for _, name := range names {
+		if isRetiredContentComponent(name) {
+			continue
+		}
 		component := bundle.Components[name]
 		if !isTripleVersion(component.Version) {
 			return nil, fmt.Errorf("组件 %s 的版本 %q 不是 MAJOR.MINOR.PATCH；升级服务只接受三段式版本", name, component.Version)
@@ -838,6 +849,9 @@ func (s *Server) publishStaged(ctx context.Context, p *principal, service update
 	bom := make([]releasepublish.DistributionComponent, 0, len(names))
 	productReleaseID := ""
 	for _, name := range names {
+		if isRetiredContentComponent(name) {
+			continue
+		}
 		component := bundle.Components[name]
 		rel, err := service.Client.FindRelease(ctx, credential, name, channel, component.Version)
 		if errors.Is(err, releasepublish.ErrNotFoundRemote) {

@@ -58,6 +58,41 @@ func TestBundledProjectProfilesProduceCompleteBundles(t *testing.T) {
 	}
 }
 
+func TestSyntropyProfileHasNoRetiredContentComponents(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", "..", "deploy", "profiles", "syntropy-release-config.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, forbidden := range []string{"content-release-check.mjs", "content-templates", "content-skills"} {
+		if strings.Contains(string(raw), forbidden) {
+			t.Fatalf("syntropy profile still contains %q", forbidden)
+		}
+	}
+	var cfg ProjectReleaseConfig
+	if err := json.Unmarshal(raw, &cfg); err != nil {
+		t.Fatal(err)
+	}
+	cfg.ProjectID = "prj_profile_test"
+	if err := cfg.Normalize(); err != nil {
+		t.Fatal(err)
+	}
+	if update := cfg.Publishing["update_service"]; update != nil {
+		if _, ok := update["components"]; ok {
+			t.Fatalf("syntropy profile still declares update_service.components: %+v", update)
+		}
+	}
+	for id, recipe := range cfg.Builds {
+		if strings.Contains(recipe.Build, "content-release-check") {
+			t.Fatalf("%s build still runs content-release-check", id)
+		}
+		for _, rule := range recipe.Artifacts {
+			if rule.Role == "content-templates" || rule.Role == "content-skills" || rule.Kind == "content" {
+				t.Fatalf("%s still declares retired content artifact %+v", id, rule)
+			}
+		}
+	}
+}
+
 // TestSyntropyProfileCarriesWindowsComputerUse 防止 Windows 原生电脑操控两件从
 // 发布配置里悄悄消失：升级服务把它们当成两个独立的产品槽位，漏掉任何一条，
 // 新版本 Windows 更新就会少下发 helper 或 NOTICES。

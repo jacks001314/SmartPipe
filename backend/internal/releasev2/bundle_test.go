@@ -235,22 +235,22 @@ func TestBuildUpgradeBundleUsesArtifactPlatformForCrossBuilds(t *testing.T) {
 
 func TestBuildUpgradeBundleDerivesContentVersionFromArtifactName(t *testing.T) {
 	run, targets, artifacts, layout := bundleFixture()
-	layout.Components = map[string]string{"content-templates": "templates"}
+	layout.Components = map[string]string{"content-plugins": "plugins"}
 	layout.ComponentVersions = map[string]string{}
 	artifacts = append(artifacts, Artifact{
-		ID: 9, RunID: run.ID, TargetID: "darwin-amd64", Role: "content-templates",
-		Name: "templates-1.2.0.tar.gz", Size: 512, SHA256: "sha256:" + strings.Repeat("f", 64),
+		ID: 9, RunID: run.ID, TargetID: "darwin-amd64", Role: "content-plugins",
+		Name: "plugins-1.2.0.tar.gz", Size: 512, SHA256: "sha256:" + strings.Repeat("f", 64),
 	})
 	now := time.Date(2026, 11, 12, 9, 0, 0, 0, time.UTC)
 	bundle, _, _, err := BuildUpgradeBundle(run, targets, artifacts, layout, now)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := bundle.Components["templates"].Version; got != "1.2.0" {
-		t.Fatalf("templates version = %q", got)
+	if got := bundle.Components["plugins"].Version; got != "1.2.0" {
+		t.Fatalf("plugins version = %q", got)
 	}
 
-	artifacts[len(artifacts)-1].Name = "templates-latest.tar.gz"
+	artifacts[len(artifacts)-1].Name = "plugins-latest.tar.gz"
 	if _, _, _, err := BuildUpgradeBundle(run, targets, artifacts, layout, now); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("unversioned content artifact err = %v", err)
 	}

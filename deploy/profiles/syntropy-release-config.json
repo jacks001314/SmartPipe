@@ -1,7 +1,7 @@
 {
   "builds": {
     "darwin-arm64": {
-      "build": "cd desktop_app && node tools/content-release-check.mjs && pnpm install --frozen-lockfile && export npm_config_fetch_timeout=600000 npm_config_fetch_retries=5 && export SYNTROPY_BUILD_DATE=\"${SMARTPIPE_BUILD_VERSION##*.}\" && node tools/build.mjs installer --target-os darwin --target-arch arm64 --thin --installer-dir dist/installers-thin --skip-tests && node tools/build.mjs installer --target-os darwin --target-arch arm64 --installer-dir dist/installers --skip-tests && node tools/update-bundle.mjs --platform darwin-arm64 --installer-dir dist/installers-thin $(grep -q -- '--installer-kind' tools/update-bundle.mjs && printf -- '--installer-kind thin')",
+      "build": "cd desktop_app && pnpm install --frozen-lockfile && export npm_config_fetch_timeout=600000 npm_config_fetch_retries=5 && export SYNTROPY_BUILD_DATE=\"${SMARTPIPE_BUILD_VERSION##*.}\" && node tools/build.mjs installer --target-os darwin --target-arch arm64 --thin --installer-dir dist/installers-thin --skip-tests && node tools/build.mjs installer --target-os darwin --target-arch arm64 --installer-dir dist/installers --skip-tests && node tools/update-bundle.mjs --platform darwin-arm64 --installer-dir dist/installers-thin $(grep -q -- '--installer-kind' tools/update-bundle.mjs && printf -- '--installer-kind thin')",
       "verify": "cd desktop_app && node tools/verify-installers.mjs --platform darwin-arm64 --expect-version \"$SMARTPIPE_BUILD_VERSION\"",
       "host_os": "darwin",
       "host_arch": "amd64",
@@ -40,13 +40,11 @@
         { "role": "node-runtime", "kind": "binary", "glob": "desktop_app/apps/desktop/resources/node/artifacts/node-runtime-linux-arm64", "os": "linux", "arch": "arm64", "required": true, "destinations": ["update:product"] },
         { "role": "worker-bootstrap", "kind": "binary", "glob": "desktop_app/apps/desktop/resources/node/artifacts/syntropy-worker-bootstrap-linux-arm64", "os": "linux", "arch": "arm64", "required": true, "destinations": ["update:product"] },
         { "role": "node-runtime", "kind": "binary", "glob": "desktop_app/apps/desktop/resources/node/artifacts/node-runtime-windows-amd64.exe", "os": "windows", "arch": "amd64", "required": true, "destinations": ["update:product"] },
-        { "role": "worker-bootstrap", "kind": "binary", "glob": "desktop_app/apps/desktop/resources/node/artifacts/syntropy-worker-bootstrap-windows-amd64.exe", "os": "windows", "arch": "amd64", "required": true, "destinations": ["update:product"] },
-        { "role": "content-templates", "kind": "content", "glob": "desktop_app/dist/update-bundle/content/templates-*.tar.gz", "required": true, "destinations": ["update:content"] },
-        { "role": "content-skills", "kind": "content", "glob": "desktop_app/dist/update-bundle/content/skills-*.tar.gz", "required": true, "destinations": ["update:content"] }
+        { "role": "worker-bootstrap", "kind": "binary", "glob": "desktop_app/apps/desktop/resources/node/artifacts/syntropy-worker-bootstrap-windows-amd64.exe", "os": "windows", "arch": "amd64", "required": true, "destinations": ["update:product"] }
       ]
     },
     "windows-amd64": {
-      "build": "cd desktop_app && node tools/content-release-check.mjs && pnpm install --frozen-lockfile && export npm_config_fetch_timeout=600000 npm_config_fetch_retries=5 && export SYNTROPY_BUILD_DATE=\"${SMARTPIPE_BUILD_VERSION##*.}\" && node tools/build.mjs installer --target-os windows --target-arch amd64 --thin --installer-dir dist/installers-thin --skip-tests && node tools/build.mjs installer --target-os windows --target-arch amd64 --installer-dir dist/installers --skip-tests && node tools/update-bundle.mjs --platform windows-amd64 --installer-dir dist/installers-thin $(grep -q -- '--installer-kind' tools/update-bundle.mjs && printf -- '--installer-kind thin')",
+      "build": "cd desktop_app && pnpm install --frozen-lockfile && export npm_config_fetch_timeout=600000 npm_config_fetch_retries=5 && export SYNTROPY_BUILD_DATE=\"${SMARTPIPE_BUILD_VERSION##*.}\" && node tools/build.mjs installer --target-os windows --target-arch amd64 --thin --installer-dir dist/installers-thin --skip-tests && node tools/build.mjs installer --target-os windows --target-arch amd64 --installer-dir dist/installers --skip-tests && node tools/update-bundle.mjs --platform windows-amd64 --installer-dir dist/installers-thin $(grep -q -- '--installer-kind' tools/update-bundle.mjs && printf -- '--installer-kind thin')",
       "verify": "cd desktop_app && node tools/verify-installers.mjs --platform windows-amd64 --expect-version \"$SMARTPIPE_BUILD_VERSION\"",
       "host_os": "darwin",
       "host_arch": "amd64",
@@ -82,10 +80,6 @@
         "app-server": { "artifactRole": "app-server" },
         "computer-use": { "artifactRole": "computer-use" },
         "computer-use-notices": { "artifactRole": "computer-use-notices" }
-      },
-      "components": {
-        "templates": { "artifactRole": "content-templates" },
-        "skills": { "artifactRole": "content-skills" }
       }
     }
   }
