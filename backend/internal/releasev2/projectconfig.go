@@ -125,7 +125,63 @@ func (c *ProjectReleaseConfig) Normalize() error {
 	}
 	c.ChannelOrder = channels
 	c.UpdateServerIDs = normalizeStrings(c.UpdateServerIDs)
+	retireLegacyContentConfig(c)
 	return nil
+}
+
+// retiredContentRole matches the two roles the old Syntropy upgrade channel used.
+func retiredContentRole(role string) bool {
+	switch strings.TrimSpace(strings.ToLower(role)) {
+	case "content-templates", "content-skills":
+		return true
+	}
+	return false
+}
+
+// retireLegacyContentConfig removes obsolete Syntropy content packaging rules even
+// when they are still persisted in a project's database row. Other projects' generic
+// content artifacts remain unchanged.
+func retireLegacyContentConfig(c *ProjectReleaseConfig) {
+	for id, recipe := range c.Builds {
+		recipe.Build = strings.ReplaceAll(recipe.Build, "node tools/content-release-check.mjs && ", "")
+		if strings.TrimSpace(recipe.Build) == "node tools/content-release-check.mjs" {
+			recipe.Build = ""
+		}
+		filtered := make([]ArtifactRule, 0, len(recipe.Artifacts))
+		for _, rule := range recipe.Artifacts {
+			if retiredContentRole(rule.Role) {
+				continue
+			}
+			// Syntropy's old content artifacts lived under update-bundle/content and
+			// were the only content rules in that path. Ignore stale duplicates too.
+			if strings.EqualFold(strings.TrimSpace(rule.Kind), "content") &&
+				strings.Contains(strings.ReplaceAll(rule.Glob, "\\", "/"), "desktop_app/dist/update-bundle/content/") {
+				continue
+			}
+			filtered = append(filtered, rule)
+		}
+		recipe.Artifacts = filtered
+		c.Builds[id] = recipe
+	}
+	update := c.Publishing["update_service"]
+	if update == nil {
+		return
+	}
+	if components, ok := update["components"].(map[string]any); ok {
+		for name, raw := range components {
+			entry, _ := raw.(map[string]any)
+			role, _ := entry["artifactRole"].(string)
+			if retiredContentRole(name) || retiredContentRole(role) {
+				delete(components, name)
+			}
+		}
+		if len(components) == 0 {
+			delete(update, "components")
+		} else {
+			update["components"] = components
+		}
+		c.Publishing["update_service"] = update
+	}
 }
 
 // TargetIDs 返回配置里的平台，按稳定顺序排序。

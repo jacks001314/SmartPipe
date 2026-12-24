@@ -232,6 +232,14 @@ type bundleOutcome struct {
 	Bundle       *releasev2.UpgradeBundle `json:"bundle"`
 }
 
+func isRetiredContentComponent(value string) bool {
+	switch strings.ToLower(strings.TrimSpace(value)) {
+	case "templates", "skills", "content-templates", "content-skills":
+		return true
+	}
+	return false
+}
+
 func (s *Server) loadBundleLayout(ctx context.Context, p *principal) (releasev2.BundleLayout, *releasev2.Profile, error) {
 	profile, _, err := s.runProfile(ctx, p.Run.ProjectID)
 	if err != nil {
@@ -259,8 +267,15 @@ func (s *Server) loadBundleLayout(ctx context.Context, p *principal) (releasev2.
 	}
 	if comps, ok := cfg["components"].(map[string]any); ok {
 		for name, raw := range comps {
+			if isRetiredContentComponent(name) {
+				continue
+			}
 			entry, _ := raw.(map[string]any)
-			if role := asString(entry["artifactRole"]); role != "" {
+			role := asString(entry["artifactRole"])
+			if isRetiredContentComponent(role) {
+				continue
+			}
+			if role != "" {
 				layout.Components[role] = name
 			}
 			if version := asString(entry["version"]); version != "" {

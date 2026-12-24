@@ -235,7 +235,14 @@ func BuildUpgradeBundle(run *Run, targets []Target, artifacts []Artifact, layout
 	components := map[string]BundleComponent{
 		layout.Product: {Version: run.Version, Slots: slots},
 	}
+	retiredContent := func(name string) bool {
+		name = strings.TrimSpace(strings.ToLower(name))
+		return name == "templates" || name == "skills"
+	}
 	for name, extra := range componentExtras {
+		if retiredContent(name) {
+			continue
+		}
 		sort.Slice(extra, func(i, j int) bool { return extra[i].Name < extra[j].Name })
 		version := strings.TrimSpace(layout.ComponentVersions[name])
 		if version == "" {
@@ -247,6 +254,9 @@ func BuildUpgradeBundle(run *Run, targets []Target, artifacts []Artifact, layout
 		components[name] = BundleComponent{Version: version, Artifacts: extra}
 	}
 	for name, version := range layout.ComponentVersions {
+		if retiredContent(name) {
+			continue
+		}
 		if _, ok := components[name]; !ok {
 			return nil, nil, "", fmt.Errorf("%w: component %s has a version but no artifacts", ErrInvalid, name)
 		}

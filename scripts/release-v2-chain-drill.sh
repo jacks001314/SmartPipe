@@ -184,11 +184,13 @@ prod=sorted(prods, key=lambda r: r.get("createdAtMs") or 0)[-1]
 arts=prod.get("artifacts") or []
 cells={(a.get("slot"),a.get("os"),a.get("arch")) for a in arts}
 content=sorted(r.get("component")+"@"+str(r.get("version")) for r in rels.values() if r.get("component") in ("templates","skills"))
+if content:
+    print("FAIL: %s still published retired content components: %s" % (sys.argv[1], content), file=sys.stderr); sys.exit(1)
 dists=d.get("distributions") or []
 print("PASS: %s product=%s 制品=%d 槽位单元=%d 内容=%s 渠道=%s" % (
     sys.argv[1], prod.get("version"), len(arts), len(cells), content,
     [x.get("productVersion") for x in dists]))
-sys.exit(0 if len(cells) >= 28 and len(content) == 2 and dists else 1)
+sys.exit(0 if len(cells) >= 28 and not content and dists else 1)
 ' "$label" || fail "$label 读回不一致"
 }
 assert_service "$PRIMARY_URL" chain-primary
