@@ -31,6 +31,11 @@ func TestGitWorkspacePrepareDiffCleanup(t *testing.T) {
 	runGitTest(t, src, "init", "-q", "-b", "main")
 	runGitTest(t, src, "config", "user.email", "test@example.com")
 	runGitTest(t, src, "config", "user.name", "test")
+	runGitTest(t, src, "config", "core.autocrlf", "false")
+	runGitTest(t, src, "config", "core.autocrlf", "false")
+	// Windows 全局 gitconfig 可能打开 autocrlf，导致 clone/checkout 后
+	// 工作区字节被改写。这里把测试仓库和 mirror 都固定为不转换换行。
+	runGitTest(t, src, "config", "core.eol", "lf")
 	if err := os.WriteFile(filepath.Join(src, "a.txt"), []byte("hello\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -88,6 +93,7 @@ func TestGitWorkspaceFetchKeepsLocalAgentBranches(t *testing.T) {
 	runGitTest(t, src, "init", "-q", "-b", "main")
 	runGitTest(t, src, "config", "user.email", "test@example.com")
 	runGitTest(t, src, "config", "user.name", "test")
+	runGitTest(t, src, "config", "core.autocrlf", "false")
 	if err := os.WriteFile(filepath.Join(src, "a.txt"), []byte("hello\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}

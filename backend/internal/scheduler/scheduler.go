@@ -26,6 +26,10 @@ var ErrWorkerNotFound = errors.New("scheduler: worker not found")
 // ErrActionNotAllowed 表示当前状态不允许执行该动作。
 var ErrActionNotAllowed = errors.New("scheduler: action not allowed")
 
+// ErrRepoUnavailable 表示无法确认远端代码基线。写代码的 worker 遇到它必须
+// 停下等待人工处理，自动重试只会反复基于旧快照启动。
+var ErrRepoUnavailable = errors.New("scheduler: repository baseline unavailable")
+
 // Runner 执行一轮 Codex 会话；生产实现直接调用 codexrunner.Run。
 type Runner interface {
 	Run(ctx context.Context, spec codexrunner.Spec) (*codexrunner.Result, error)
@@ -78,6 +82,12 @@ type PullMerger interface {
 // Tracker 实现它就启用；测试里的假 tracker 不实现也不影响。
 type RepoSyncer interface {
 	SyncRepo(ctx context.Context, projectID string) error
+}
+
+// RepoStater 是有状态版本：除了刷新，还返回这次刷新实际得到的提交。
+// 新代码优先使用它，把提交号写进提示词、worker 基线和工作区校验。
+type RepoStater interface {
+	SyncRepoState(ctx context.Context, projectID string) (*RepoState, error)
 }
 
 // Mention 是群里要被 @ 的同事。ID 用于蓝信 reminder，Name 用于正文前缀。
@@ -492,7 +502,11 @@ func (s *Scheduler) runChat(ctx context.Context, p *Project, history []ChatMessa
 		}
 	}
 	participants := s.chatParticipants(ctx, msg)
-	prompt := buildChatPrompt(p, history, participants, msg, referenced, activeWorker, refIssue)
+	repoState, repoErr := s.repoState(ctx, p)
+	if repoErr != nil {
+		log.Printf("[scheduler] chat repo state project=%s: %v", p.ID, repoErr)
+	}
+	prompt := buildChatPromptWithRepo(p, repoState, history, participants, msg, referenced, activeWorker, refIssue)
 	images, listing, cleanup, err := saveChatAttachments(msg)
 	if err != nil {
 		return nil, err
@@ -1165,11 +1179,25 @@ func (s *Scheduler) execute(ctx context.Context, w *Worker, trigger string) erro
 	if s.workspace == nil || s.committer == nil || s.vcs == nil {
 		return errors.New("scheduler: workspace/committer/vcs not configured")
 	}
-	if syncer, ok := s.tracker.(RepoSyncer); ok {
-		// 每次开跑前同步一次：agents 改动必须基于当前 main，而不是克隆那天的代码。
-		if err := syncer.SyncRepo(ctx, p.ID); err != nil {
-			log.Printf("[scheduler] sync repo before issue %d failed, using existing refs: %v", w.Issue, err)
-		}
+	// 每次开跑前同步一次：agents 改动必须基于当前 main，而不是克隆那天的代码。
+	// 这里不能吞掉同步失败。写代码的 worker 一旦拿不到远端基线，继续跑只会
+	// 产出基于旧提交的补丁，后面还要花更长时间排查冲突。
+	repoState, syncErr := s.repoState(ctx, p)
+	if syncErr != nil {
+		cause := fmt.Errorf("%w: %v", ErrRepoUnavailable, syncErr)
+		w.LastError = "同步远端失败：" + shortErr(syncErr)
+		w.BlockedReason = "无法确认最新代码基线：" + shortErr(syncErr)
+		_ = s.setState(ctx, w, StateBlocked, "同步远端失败，未启动修改", "scheduler")
+		s.notifyIssue(ctx, p, w, "同步远端失败，未启动修改："+shortErr(syncErr))
+		return cause
+	}
+	if repoState != nil && !repoState.Fresh && strings.TrimSpace(repoState.Head) == "" {
+		err := fmt.Errorf("%w: project %s has no verifiable repo base", ErrRepoUnavailable, p.ID)
+		w.LastError = err.Error()
+		w.BlockedReason = "无法确认最新代码基线"
+		_ = s.setState(ctx, w, StateBlocked, "仓库状态不可验证，未启动修改", "scheduler")
+		s.notifyIssue(ctx, p, w, "仓库状态不可验证，未启动修改："+shortErr(err))
+		return err
 	}
 	dir, branch, err := s.workspace.Prepare(ctx, p, w.Issue, w.PRNumber > 0)
 	if err != nil {
@@ -1313,7 +1341,9 @@ func (s *Scheduler) failWorker(ctx context.Context, w *Worker, cause error) {
 	w.LastError = cause.Error()
 	state := StateBlocked
 	w.BlockedReason = clamp(cause.Error(), 500)
-	if w.Attempts < s.cfg.MaxAttempts {
+	// 仓库基线不可用不是瞬时失败：自动重试会在环境恢复前反复启动旧快照。
+	// 交给人工处理后，用 /retry 或控制台重试才会重新排队。
+	if w.Attempts < s.cfg.MaxAttempts && !errors.Is(cause, ErrRepoUnavailable) {
 		state = StateQueued
 		w.BlockedReason = ""
 	}
@@ -1498,6 +1528,53 @@ func chatWorkDir(p *Project) string {
 		return p.LocalPath
 	}
 	return "."
+}
+
+// repoState 请求 admin-api 用凭据刷新规范 clone，并返回本次实际得到的提交。
+// 同步失败时仍然返回一个可解释的 state（带 Note），只读聊天可以基于旧快照回答，
+// 但提示词会明确标注“未能确认远端最新”；需要写代码的流程另行要求 Fresh。
+func (s *Scheduler) repoState(ctx context.Context, p *Project) (*RepoState, error) {
+	if p == nil {
+		return nil, nil
+	}
+	if syncer, ok := s.tracker.(RepoStater); ok {
+		state, err := syncer.SyncRepoState(ctx, p.ID)
+		if err != nil {
+			if state == nil {
+				state = &RepoState{Path: p.LocalPath, Branch: firstNonEmpty(p.DefaultBase, "main")}
+			}
+			state.Fresh = false
+			if state.FetchedAt.IsZero() {
+				state.FetchedAt = s.now()
+			}
+			if strings.TrimSpace(state.Note) == "" {
+				state.Note = "刷新远端失败：" + shortErr(err)
+			}
+			return state, err
+		}
+		if state != nil {
+			if state.Path == "" {
+				state.Path = p.LocalPath
+			}
+			if state.Branch == "" {
+				state.Branch = firstNonEmpty(p.DefaultBase, "main")
+			}
+			if state.FetchedAt.IsZero() {
+				state.FetchedAt = s.now()
+			}
+		}
+		return state, nil
+	}
+	if syncer, ok := s.tracker.(RepoSyncer); ok {
+		if err := syncer.SyncRepo(ctx, p.ID); err != nil {
+			return &RepoState{
+				Path: p.LocalPath, Branch: firstNonEmpty(p.DefaultBase, "main"),
+				Fresh: false, FetchedAt: s.now(),
+				Note: "刷新远端失败：" + shortErr(err),
+			}, err
+		}
+	}
+	return nil, nil
 }
 
 // resolveModelEnv 读取项目绑定的供应商配置；失败时返回 nil，由 Codex 默认配置兜底。

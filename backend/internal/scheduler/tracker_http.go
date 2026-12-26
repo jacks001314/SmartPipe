@@ -88,19 +88,41 @@ func (t *HTTPTracker) doWithClient(ctx context.Context, client *http.Client, met
 	return nil
 }
 
-// SyncRepo 让 admin-api 用凭据把项目的本地 clone 拉到远端最新。
-// 调度器自己拿不到 GitHub 凭据，只能从这里拿到新鲜代码。
-func (t *HTTPTracker) SyncRepo(ctx context.Context, projectID string) error {
+// SyncRepoState 让 admin-api 用凭据把项目的规范 clone 拉到远端最新，
+// 并把这次刷新实际得到的提交返回给调用方。聊天、修复和后续验证都绑定
+// 这里返回的 Head，而不是各自再猜一次本地目录里的分支。
+func (t *HTTPTracker) SyncRepoState(ctx context.Context, projectID string) (*RepoState, error) {
 	var out struct {
-		Head    string `json:"head"`
-		Branch  string `json:"branch"`
-		Updated bool   `json:"updated"`
-		Note    string `json:"note"`
+		Path      string `json:"path"`
+		Head      string `json:"head"`
+		Branch    string `json:"branch"`
+		Updated   bool   `json:"updated"`
+		FetchedAt string `json:"fetched_at"`
+		Fresh     bool   `json:"fresh"`
+		Note      string `json:"note"`
 	}
 	if err := t.do(ctx, http.MethodPost, "/admin/repos/sync", map[string]string{"project_id": projectID}, &out); err != nil {
-		return err
+		return nil, err
 	}
-	return nil
+	state := &RepoState{
+		Path: out.Path, Head: out.Head, Branch: out.Branch, Updated: out.Updated,
+		Fresh: out.Fresh, Note: out.Note,
+	}
+	if out.FetchedAt != "" {
+		if parsed, err := time.Parse(time.RFC3339, out.FetchedAt); err == nil {
+			state.FetchedAt = parsed
+		}
+	}
+	if state.Branch == "" {
+		state.Branch = "main"
+	}
+	return state, nil
+}
+
+// SyncRepo 保留兼容接口，旧测试替身和旧调用方仍可使用。
+func (t *HTTPTracker) SyncRepo(ctx context.Context, projectID string) error {
+	_, err := t.SyncRepoState(ctx, projectID)
+	return err
 }
 
 // CreateIssue 建 Issue。

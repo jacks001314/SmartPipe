@@ -132,7 +132,11 @@ func (s *Scheduler) allowAutoReply(ctx context.Context, p *Project, chatID strin
 
 func (s *Scheduler) runTriage(ctx context.Context, p *Project, history []ChatMessage, msg Inbound) (*TriageDecision, error) {
 	participants := s.chatParticipants(ctx, msg)
-	prompt := buildObservePrompt(p, history, participants, msg)
+	repoState, repoErr := s.repoState(ctx, p)
+	if repoErr != nil {
+		log.Printf("[scheduler] triage repo state project=%s: %v", p.ID, repoErr)
+	}
+	prompt := buildObservePromptWithRepo(p, repoState, history, participants, msg)
 	images, listing, cleanup, err := saveChatAttachments(msg)
 	if err != nil {
 		return nil, err

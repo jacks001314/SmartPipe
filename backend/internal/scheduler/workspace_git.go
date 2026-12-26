@@ -108,16 +108,20 @@ func (g *GitWorkspace) Prepare(ctx context.Context, p *Project, issue int, prese
 			return "", "", fmt.Errorf("scheduler: mirror %s: %w: %s", p.ID, err, out)
 		}
 	} else if out, err := g.run(ctx, repo, "fetch", "--no-prune", "--all"); err != nil {
-		// 拉取失败不影响后续（基分支可能已经存在），但绝不能 prune：
-		// mirror 里的 agent/* 分支只存在于本机，且可能正被别的 worktree 使用。
-		// 一旦 prune 掉，那个 worktree 的 HEAD 会变成未出生分支，下一次提交
-		// 就成了孤儿根提交，PR 会因“没有共同祖先”被 GitHub 拒绝。
-		_ = out
+		// 绝不能 prune：mirror 里的 agent/* 分支只存在于本机，且可能正被
+		// 别的 worktree 使用。一旦 prune 掉，那个 worktree 的 HEAD 会变成
+		// 未出生分支，下一次提交就成了孤儿根提交，PR 会因“没有共同祖先”
+		// 被 GitHub 拒绝。fetch 失败也不能继续假装基线是最新的：旧 refs
+		// 可能还能创建 worktree，但产物会基于过期提交。
+		return "", "", fmt.Errorf("scheduler: refresh mirror %s: %w: %s", p.ID, err, strings.TrimSpace(out))
 	}
 
 	base := firstNonEmpty(p.DefaultBase, "main")
+	// 规范 clone 已经由 admin-api 刷新，mirror 的 fetch 会更新 origin/<base>。
+	// 优先使用远端跟踪引用，避免 mirror 里较早的本地 refs/heads/<base>
+	// 把刚 fetch 到的提交挡在基线选择之外。
 	ref := ""
-	for _, candidate := range []string{"refs/heads/" + base, "origin/" + base, base} {
+	for _, candidate := range []string{"refs/remotes/origin/" + base, "origin/" + base, "refs/heads/" + base, base} {
 		if _, err := g.run(ctx, repo, "rev-parse", "--verify", candidate); err == nil {
 			ref = candidate
 			break
@@ -126,6 +130,10 @@ func (g *GitWorkspace) Prepare(ctx context.Context, p *Project, issue int, prese
 	if ref == "" {
 		return "", "", fmt.Errorf("scheduler: base branch %q not found in %s", base, p.ID)
 	}
+	baseSHA, err := g.run(ctx, repo, "rev-parse", ref)
+	if err != nil {
+		return "", "", fmt.Errorf("scheduler: resolve base %s: %w", ref, err)
+	}
 	if out, err := g.run(ctx, repo, "worktree", "add", "-B", branch, dir, ref); err != nil {
 		// 目录可能残留：清掉后再试一次。
 		_, _ = g.run(ctx, p.LocalPath, "worktree", "remove", "--force", dir)
@@ -133,6 +141,13 @@ func (g *GitWorkspace) Prepare(ctx context.Context, p *Project, issue int, prese
 		if out2, err2 := g.run(ctx, repo, "worktree", "add", "-B", branch, dir, ref); err2 != nil {
 			return "", "", fmt.Errorf("scheduler: add worktree: %w: %s %s", err, out, out2)
 		}
+	}
+	head, err := g.run(ctx, dir, "rev-parse", "HEAD")
+	if err != nil {
+		return "", "", fmt.Errorf("scheduler: verify worktree base: %w", err)
+	}
+	if strings.TrimSpace(head) != strings.TrimSpace(baseSHA) {
+		return "", "", fmt.Errorf("scheduler: worktree HEAD %s does not match base %s", shortSHA(head), shortSHA(baseSHA))
 	}
 	return dir, branch, nil
 }

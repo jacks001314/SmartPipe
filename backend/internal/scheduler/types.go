@@ -95,6 +95,24 @@ type Project struct {
 	Policy      ChatPolicy
 }
 
+// RepoState 是 admin-api 完成一次带凭据刷新后的可核对状态。
+// Head 是后续任务绑定的提交，FetchedAt 证明快照年龄；Fresh=false 时
+// 回答或任务必须显式标注“无法确认远端最新”，不能继续冒充当前 main。
+type RepoState struct {
+	Path        string    `json:"path"`
+	Head        string    `json:"head"`
+	Branch      string    `json:"branch"`
+	Updated     bool      `json:"updated"`
+	Fresh       bool      `json:"fresh"`
+	FetchedAt   time.Time `json:"fetched_at"`
+	Note        string    `json:"note,omitempty"`
+	Total       int       `json:"total,omitempty"`
+	Recent      int       `json:"recent,omitempty"`
+	Merges      int       `json:"merges,omitempty"`
+	NoMerges    int       `json:"no_merges,omitempty"`
+	FirstParent int       `json:"first_parent,omitempty"`
+}
+
 // ChatPolicy 是群级响应策略。Mode=at_only 时仅处理 @、回复机器人或明确命令；
 // smart 观察所有消息并按置信度响应；all 让所有消息进入完整 chat agent。
 type ChatPolicy struct {

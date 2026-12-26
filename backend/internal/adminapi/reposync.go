@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -24,11 +25,18 @@ func (a *API) registerRepoSync(party iris.Party) {
 }
 
 type repoSyncResult struct {
-	Path    string `json:"path"`
-	Branch  string `json:"branch"`
-	Head    string `json:"head"`
-	Updated bool   `json:"updated"`
-	Note    string `json:"note,omitempty"`
+	Path        string `json:"path"`
+	Branch      string `json:"branch"`
+	Head        string `json:"head"`
+	Updated     bool   `json:"updated"`
+	FetchedAt   string `json:"fetched_at"`
+	Fresh       bool   `json:"fresh"`
+	Note        string `json:"note,omitempty"`
+	Total       int    `json:"total,omitempty"`
+	Recent      int    `json:"recent,omitempty"`
+	Merges      int    `json:"merges,omitempty"`
+	NoMerges    int    `json:"no_merges,omitempty"`
+	FirstParent int    `json:"first_parent,omitempty"`
 }
 
 func (a *API) syncProjectRepo(c iris.Context) {
@@ -80,8 +88,14 @@ func (a *API) syncProjectRepo(c iris.Context) {
 		return
 	}
 	res.Path = dir
+	res.FetchedAt = time.Now().Format(time.RFC3339)
+	// Note 非空表示远端引用已经更新，但当前工作区为了保留本地改动没有前进。
+	// 对聊天来说它仍不是“与远端 HEAD 一致”的快照，必须标成非 fresh。
+	res.Fresh = strings.TrimSpace(res.Note) == ""
+	fillRepoCommitStats(ctx, dir, branch, res)
 	a.audit(ctx, c, "repo.sync", "project", project.ID, &project.ID, "ok",
-		map[string]any{"head": res.Head, "branch": res.Branch, "updated": res.Updated})
+		map[string]any{"head": res.Head, "branch": res.Branch, "updated": res.Updated,
+			"recent": res.Recent, "merges": res.Merges, "no_merges": res.NoMerges})
 	_ = c.JSON(envelope{Data: res})
 }
 
@@ -115,13 +129,49 @@ func syncLocalClone(ctx context.Context, dir, remote, token, branch string) (*re
 		res.Note = "本地分支不是远端的祖先，保持原样未快进"
 		return res, nil
 	}
-	if _, err := gitLine(ctx, dir, "rev-parse", "--abbrev-ref", "HEAD"); err == nil {
-		if _, err := gitLine(ctx, dir, "reset", "--hard", head); err != nil {
-			return nil, fmt.Errorf("快进本地分支: %w", unwrapGitOutput(err))
-		}
+	// 规范 clone 可能同时被人打开查看或临时修改。快进前先确认工作区能被
+	// 安全更新：merge --ff-only 会保留未冲突的本地改动，只在快进会覆盖它们时
+	// 失败。失败时保留工作区并只更新 origin/<branch>，不能 reset --hard。
+	if _, err := gitLine(ctx, dir, "merge", "--ff-only", head); err != nil {
+		res.Note = "本地 clone 有改动或分叉，仅更新远端引用，未移动工作区"
+		return res, nil
 	}
 	res.Updated = before != head
 	return res, nil
+}
+
+// fillRepoCommitStats 给群聊和仓库状态页一份服务端计算的提交口径。
+// 默认统计最近 48 小时，分开总数、合并提交和非合并提交，避免模型把
+// 并行分支合并出来的历史总量误当成独立改动数。
+func fillRepoCommitStats(ctx context.Context, dir, branch string, res *repoSyncResult) {
+	if res == nil || dir == "" {
+		return
+	}
+	ref := strings.TrimSpace(res.Head)
+	if ref == "" {
+		ref = "refs/remotes/origin/" + branch
+	}
+	sctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	since := "--since=" + time.Now().Add(-48*time.Hour).Format(time.RFC3339)
+	count := func(extra ...string) int {
+		args := append([]string{"rev-list", "--count", since}, extra...)
+		args = append(args, ref)
+		out, err := gitLine(sctx, dir, args...)
+		if err != nil {
+			return 0
+		}
+		n, _ := strconv.Atoi(strings.TrimSpace(out))
+		return n
+	}
+	res.Recent = count()
+	res.Merges = count("--merges")
+	res.NoMerges = count("--no-merges")
+	res.FirstParent = count("--first-parent")
+	all, err := gitLine(sctx, dir, "rev-list", "--count", ref)
+	if err == nil {
+		res.Total, _ = strconv.Atoi(strings.TrimSpace(all))
+	}
 }
 
 func gitLine(ctx context.Context, dir string, args ...string) (string, error) {

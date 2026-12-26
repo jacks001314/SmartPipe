@@ -193,10 +193,42 @@ func ParseChatDecision(raw string) (*ChatDecision, error) {
 }
 
 func buildChatPrompt(p *Project, history []ChatMessage, participants []Participant, msg Inbound, referenced int, activeWorker *Worker, refIssue *Issue) string {
+	return buildChatPromptWithRepo(p, nil, history, participants, msg, referenced, activeWorker, refIssue)
+}
+
+// buildChatPromptWithRepo 在聊天提示词里带上本次刷新得到的提交和统计。
+// 没有刷新结果时也必须明确说“未确认远端最新”，不能把本地快照当成当前 main。
+func buildChatPromptWithRepo(p *Project, state *RepoState, history []ChatMessage, participants []Participant, msg Inbound, referenced int, activeWorker *Worker, refIssue *Issue) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "项目：%s（仓库 %s，默认分支 %s）\n", p.Name, p.Repo, p.DefaultBase)
 	if p.LocalPath != "" {
 		fmt.Fprintf(&b, "本地代码目录：%s（只读）\n", p.LocalPath)
+	}
+	if state != nil && strings.TrimSpace(state.Head) != "" {
+		fmt.Fprintf(&b, "本次代码快照：%s", shortSHA(state.Head))
+		if !state.FetchedAt.IsZero() {
+			fmt.Fprintf(&b, "，抓取于 %s", state.FetchedAt.Format("2006-01-02 15:04:05"))
+		}
+		if state.Fresh {
+			b.WriteString("（已从远端刷新）\n")
+		} else {
+			b.WriteString("（未能确认远端最新）\n")
+		}
+		if state.Note != "" {
+			fmt.Fprintf(&b, "快照说明：%s\n", state.Note)
+		}
+		if state.Recent > 0 || state.Total > 0 {
+			fmt.Fprintf(&b, "提交统计（服务端统计，最近 48 小时）：总数 %d，合并 %d，非合并 %d，主线 first-parent %d；仓库累计 %d。\n",
+				state.Recent, state.Merges, state.NoMerges, state.FirstParent, state.Total)
+			b.WriteString("回答提交量时必须引用上面的数字和快照提交，不要自己猜；如果被问“最新”而快照不是 fresh，要明确说明无法确认远端最新。\n")
+		}
+	} else if state != nil {
+		b.WriteString("本次未能确认远端代码基线：本地目录只是缓存，不能声称代表当前 main。\n")
+		if state.Note != "" {
+			fmt.Fprintf(&b, "同步说明：%s\n", state.Note)
+		}
+	} else if p.LocalPath != "" {
+		b.WriteString("本次没有拿到远端刷新结果：本地目录只是缓存，不能声称代表当前 main。\n")
 	}
 	writeParticipants(&b, msg, participants)
 	if referenced > 0 {
@@ -235,8 +267,23 @@ func buildChatPrompt(p *Project, history []ChatMessage, participants []Participa
 }
 
 func buildObservePrompt(p *Project, history []ChatMessage, participants []Participant, msg Inbound) string {
+	return buildObservePromptWithRepo(p, nil, history, participants, msg)
+}
+
+func buildObservePromptWithRepo(p *Project, state *RepoState, history []ChatMessage, participants []Participant, msg Inbound) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "项目：%s（仓库 %s）\n", p.Name, p.Repo)
+	if state != nil && strings.TrimSpace(state.Head) != "" {
+		fmt.Fprintf(&b, "代码快照：%s", shortSHA(state.Head))
+		if state.Fresh {
+			b.WriteString("（已刷新）\n")
+		} else {
+			b.WriteString("（未确认远端最新，回答需说明）\n")
+		}
+		if state.Recent > 0 || state.Total > 0 {
+			fmt.Fprintf(&b, "最近 48 小时提交：总数 %d，合并 %d，非合并 %d。\n", state.Recent, state.Merges, state.NoMerges)
+		}
+	}
 	writeParticipants(&b, msg, participants)
 	if len(history) > 0 {
 		b.WriteString("\n最近群聊：\n")

@@ -75,6 +75,56 @@ func TestSyncLocalCloneFastForwardsFromRemote(t *testing.T) {
 	}
 }
 
+func TestSyncLocalClonePreservesDirtyWorktree(t *testing.T) {
+	root := t.TempDir()
+	remote := filepath.Join(root, "remote.git")
+	seed := filepath.Join(root, "seed")
+	runGitForTest(t, root, "init", "-q", "--bare", "-b", "main", remote)
+	if err := os.MkdirAll(seed, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGitForTest(t, root, "init", "-q", "-b", "main", seed)
+	runGitForTest(t, seed, "config", "user.email", "test@example.com")
+	runGitForTest(t, seed, "config", "user.name", "test")
+	runGitForTest(t, seed, "config", "core.autocrlf", "false")
+	if err := os.WriteFile(filepath.Join(seed, "a.txt"), []byte("v1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGitForTest(t, seed, "add", ".")
+	runGitForTest(t, seed, "commit", "-q", "-m", "v1")
+	runGitForTest(t, seed, "remote", "add", "origin", remote)
+	runGitForTest(t, seed, "push", "-q", "origin", "main")
+
+	clone := filepath.Join(root, "clone")
+	runGitForTest(t, root, "-c", "core.autocrlf=false", "clone", "-q", remote, clone)
+	runGitForTest(t, clone, "config", "core.autocrlf", "false")
+	oldHead := runGitForTest(t, clone, "rev-parse", "HEAD")
+
+	// 本地改动位于 a.txt，远端也只改 a.txt，快进会覆盖它，必须保留工作区和 HEAD。
+	if err := os.WriteFile(filepath.Join(clone, "a.txt"), []byte("local edit\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(seed, "a.txt"), []byte("v2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGitForTest(t, seed, "commit", "-q", "-am", "v2")
+	runGitForTest(t, seed, "push", "-q", "origin", "main")
+
+	res, err := syncLocalClone(context.Background(), clone, remote, "", "main")
+	if err != nil {
+		t.Fatalf("syncLocalClone: %v", err)
+	}
+	if res.Note == "" {
+		t.Fatalf("conflicting dirty worktree should be reported, head=%s old=%s", res.Head, oldHead)
+	}
+	if data, _ := os.ReadFile(filepath.Join(clone, "a.txt")); string(data) != "local edit\n" {
+		t.Fatalf("dirty edit was overwritten: %q", data)
+	}
+	if got := runGitForTest(t, clone, "rev-parse", "HEAD"); got != oldHead {
+		t.Fatalf("HEAD moved to %s, want %s", got, oldHead)
+	}
+}
+
 func TestSyncLocalCloneRejectsMissingRepo(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "missing")
 	if _, err := syncLocalClone(context.Background(), dir, "https://example.invalid/x.git", "", "main"); err == nil {

@@ -84,6 +84,25 @@ type fakeTracker struct {
 
 	uploads   []string
 	uploadErr error
+
+	repoState *RepoState
+	repoErr   error
+	syncCalls int
+}
+
+func (f *fakeTracker) SyncRepoState(ctx context.Context, projectID string) (*RepoState, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.syncCalls++
+	if f.repoErr != nil {
+		state := f.repoState
+		if state == nil {
+			state = &RepoState{Path: "/tmp/repo", Branch: "main", Fresh: false}
+		}
+		state.Note = "刷新远端失败：" + f.repoErr.Error()
+		return state, f.repoErr
+	}
+	return f.repoState, nil
 }
 
 func newFakeTracker() *fakeTracker {
@@ -373,6 +392,61 @@ func TestChatAnswerRepliesToGroup(t *testing.T) {
 	}
 	if h.runner.last().Sandbox != "read-only" {
 		t.Fatalf("chat worker must be read-only, got %q", h.runner.last().Sandbox)
+	}
+}
+
+func TestChatPromptCarriesFreshRepoState(t *testing.T) {
+	h := newHarness(t, Config{})
+	h.tracker.repoState = &RepoState{
+		Path: "/tmp/repo", Head: "7fe452d93148028926fe73943cb6928a7c40b1fa", Branch: "main",
+		Fresh: true, FetchedAt: time.Date(2026, 12, 16, 10, 24, 44, 0, time.FixedZone("CST", 8*3600)),
+		Recent: 874, Merges: 233, NoMerges: 641, FirstParent: 215, Total: 4944,
+	}
+	h.runner.chatReply = `{"action":"answer","reply":"最近 48 小时 874 个提交，其中合并 233 个。"}`
+	if err := h.s.HandleMessage(context.Background(), msg("m-repo-state", "最近两天提交多少？")); err != nil {
+		t.Fatalf("handle: %v", err)
+	}
+	prompt := h.runner.last().Prompt
+	for _, want := range []string{"7fe452d9", "2026-12-16 10:24:44", "874", "233", "641", "已从远端刷新"} {
+		if !strings.Contains(prompt, want) {
+			t.Fatalf("chat prompt missing %q: %s", want, prompt)
+		}
+	}
+	if h.tracker.syncCalls == 0 {
+		t.Fatal("chat should refresh repo state before answering")
+	}
+}
+
+func TestChatPromptMarksStaleRepoState(t *testing.T) {
+	h := newHarness(t, Config{})
+	h.tracker.repoErr = errors.New("tls handshake failed")
+	h.runner.chatReply = `{"action":"answer","reply":"当前无法确认远端最新代码。"}`
+	if err := h.s.HandleMessage(context.Background(), msg("m-repo-stale", "现在 main 最新提交是什么？")); err != nil {
+		t.Fatalf("handle: %v", err)
+	}
+	prompt := h.runner.last().Prompt
+	if !strings.Contains(prompt, "未能确认远端代码基线") || !strings.Contains(prompt, "tls handshake failed") {
+		t.Fatalf("stale state not surfaced: %s", prompt)
+	}
+}
+
+func TestFixWorkerStopsWhenRepoRefreshFails(t *testing.T) {
+	h := newHarness(t, Config{})
+	h.runner.chatReply = `{"action":"issue","title":"导出无响应","body":"点导出没反应","severity":"high"}`
+	if err := h.s.HandleMessage(context.Background(), msg("m-sync-fail", "导出点了没反应")); err != nil {
+		t.Fatalf("handle: %v", err)
+	}
+	h.tracker.repoErr = errors.New("admin-api unreachable")
+	if err := h.s.DispatchOnce(context.Background()); err != nil {
+		t.Fatalf("dispatch: %v", err)
+	}
+	h.s.Wait()
+	if h.runner.count("fix") != 0 {
+		t.Fatalf("fix worker must not start with stale code, specs=%+v", h.runner.specs)
+	}
+	w, _ := h.repo.GetWorker(context.Background(), "wk-1")
+	if w == nil || w.State != StateBlocked {
+		t.Fatalf("worker should be blocked, got %+v", w)
 	}
 }
 
