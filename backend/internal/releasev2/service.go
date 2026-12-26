@@ -13,6 +13,8 @@ type Repository interface {
 	GetReleaseV2Plan(context.Context, string) (*Plan, error)
 	CreateRunFromPlan(context.Context, *Run, []Target) (*Run, error)
 	GetRun(context.Context, string) (*Run, error)
+	GetReleaseV2RunByIdempotency(context.Context, string, string) (*Run, error)
+	GetActiveReleaseV2RunByVersion(context.Context, string, string) (*Run, error)
 	ListRuns(context.Context, string, int) ([]Run, error)
 	ListTargets(context.Context, string) ([]Target, error)
 	ListArtifacts(context.Context, string) ([]Artifact, error)
@@ -125,6 +127,26 @@ func (s *Service) GetRunBundle(ctx context.Context, id string, eventAfter int64,
 
 func (s *Service) ListRuns(ctx context.Context, projectID string, limit int) ([]Run, error) {
 	return s.repo.ListRuns(ctx, strings.TrimSpace(projectID), limit)
+}
+
+// GetRunByIdempotency 按项目与幂等键直接查询运行，避免受列表条数限制。
+func (s *Service) GetRunByIdempotency(ctx context.Context, projectID, key string) (*Run, error) {
+	projectID = strings.TrimSpace(projectID)
+	key = strings.TrimSpace(key)
+	if projectID == "" || key == "" {
+		return nil, fmt.Errorf("%w: project_id and idempotency_key are required", ErrInvalid)
+	}
+	return s.repo.GetReleaseV2RunByIdempotency(ctx, projectID, key)
+}
+
+// GetActiveRunByVersion 返回同项目同版本尚未结束的最新运行。
+func (s *Service) GetActiveRunByVersion(ctx context.Context, projectID, version string) (*Run, error) {
+	projectID = strings.TrimSpace(projectID)
+	version = strings.TrimSpace(version)
+	if projectID == "" || version == "" {
+		return nil, fmt.Errorf("%w: project_id and version are required", ErrInvalid)
+	}
+	return s.repo.GetActiveReleaseV2RunByVersion(ctx, projectID, version)
 }
 
 func (s *Service) ListExecutors(ctx context.Context) ([]Executor, error) {

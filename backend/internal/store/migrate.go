@@ -70,6 +70,31 @@ CREATE INDEX IF NOT EXISTS release_executor_commands_pending_idx
 var migrations = []migration{
 
 	{
+		version: 68,
+		name:    "scheduler_release_watches",
+		sql: `
+CREATE TABLE IF NOT EXISTS scheduler_release_watches (
+    run_id               TEXT NOT NULL,
+    project_id           TEXT NOT NULL DEFAULT '',
+    project_name         TEXT NOT NULL DEFAULT '',
+    bot_id               TEXT NOT NULL DEFAULT '',
+    chat_id              TEXT NOT NULL DEFAULT '',
+    chat_type            TEXT NOT NULL DEFAULT 'group',
+    sender_id            TEXT NOT NULL DEFAULT '',
+    sender_name          TEXT NOT NULL DEFAULT '',
+    version              TEXT NOT NULL DEFAULT '',
+    tag                  TEXT NOT NULL DEFAULT '',
+    last_notified_status TEXT NOT NULL DEFAULT '',
+    created_at           TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at           TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (run_id, chat_type, chat_id, bot_id)
+);
+CREATE INDEX IF NOT EXISTS scheduler_release_watches_active_idx
+  ON scheduler_release_watches (last_notified_status, created_at);
+`,
+	},
+
+	{
 		version: 63,
 		name:    "scheduler_chat_sender_name",
 		sql: `

@@ -155,6 +155,38 @@ func (s *Store) GetRun(ctx context.Context, id string) (*releasev2.Run, error) {
 	return run, err
 }
 
+// GetReleaseV2RunByIdempotency 按项目与幂等键直接查询运行，走唯一索引。
+// 未命中返回 ErrNotFound。
+func (s *Store) GetReleaseV2RunByIdempotency(ctx context.Context, projectID, key string) (*releasev2.Run, error) {
+	projectID = strings.TrimSpace(projectID)
+	key = strings.TrimSpace(key)
+	if projectID == "" || key == "" {
+		return nil, ErrNotFound
+	}
+	return s.releaseV2RunByIDempotency(ctx, projectID, key)
+}
+
+// GetActiveReleaseV2RunByVersion 返回同项目同版本尚未结束的最新运行。
+// 未命中返回 ErrNotFound。
+func (s *Store) GetActiveReleaseV2RunByVersion(ctx context.Context, projectID, version string) (*releasev2.Run, error) {
+	projectID = strings.TrimSpace(projectID)
+	version = strings.TrimSpace(version)
+	if projectID == "" || version == "" {
+		return nil, ErrNotFound
+	}
+	row := s.db.QueryRowContext(ctx, `
+SELECT `+releaseV2RunColumns+`
+  FROM release_v2_runs
+ WHERE project_id=$1 AND version=$2
+   AND status NOT IN ('published','built','failed','cancelled')
+ ORDER BY created_at DESC LIMIT 1`, projectID, version)
+	run, err := scanReleaseV2Run(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	return run, err
+}
+
 // SetRunSource 记录一次运行的冻结源码归档，执行器之后只从这里取源码。
 func (s *Store) SetRunSource(ctx context.Context, runID, sha256, storageKey string) error {
 	res, err := s.db.ExecContext(ctx, `

@@ -111,8 +111,10 @@ services:
       SCHEDULER_REPO_CACHE: /data/scheduler-repos
       SCHEDULER_OUTPUT_DIR: /data/scheduler-outputs
       SMARTPIPE_ADMIN_URL: http://app:8092
+      SMARTPIPE_ADMIN_TOKEN: ${SMARTPIPE_ADMIN_TOKEN}
       BOT_ADDR: http://app:8093
       INTERNAL_TOKEN: ${SMARTPIPE_BOT_INTERNAL_TOKEN}
+      SCHEDULER_RELEASE_WATCH_SEC: ${SCHEDULER_RELEASE_WATCH_SEC:-15}
       CODEX_PATH: /usr/local/bin/codex
       # 容器内无法创建 user namespace，Codex 自带沙箱起不来；
       # 隔离由本容器承担，模型进程内层关闭沙箱。

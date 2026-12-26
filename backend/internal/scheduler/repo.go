@@ -46,4 +46,15 @@ type Repo interface {
 	ListWorkers(ctx context.Context) ([]*Worker, error)
 	// ClaimNext 原子地领取一个排队中的 worker；没有名额时返回 nil, nil。
 	ClaimNext(ctx context.Context, maxGlobal, maxPerProject int) (*Worker, error)
+
+	// CreateReleaseWatch 登记一条蓝信发版运行的进度通知；同一运行同一会话只保留一条。
+	CreateReleaseWatch(ctx context.Context, w *ReleaseWatch) error
+	// GetReleaseWatch 读取指定会话对某次发版的观察；不存在返回 nil, nil。
+	GetReleaseWatch(ctx context.Context, runID, chatID, chatType, botID string) (*ReleaseWatch, error)
+	// HasReleaseWatch 判断某次发版是否已经登记过任意会话的观察。
+	HasReleaseWatch(ctx context.Context, runID string) (bool, error)
+	// ListReleaseWatches 返回尚未终态的发版观察，按创建时间升序。
+	ListReleaseWatches(ctx context.Context, limit int) ([]*ReleaseWatch, error)
+	// MarkReleaseWatchNotified 记录某个会话最近一次已通知的状态。
+	MarkReleaseWatchNotified(ctx context.Context, runID, chatID, chatType, botID, status string, at time.Time) error
 }

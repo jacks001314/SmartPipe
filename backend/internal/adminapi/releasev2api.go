@@ -50,6 +50,13 @@ type releaseV2RunRequest struct {
 	// Version 是界面上指定的发布版本；填写后建单会先把版本写进仓库、提交主干并打 tag。
 	Version string `json:"version,omitempty"`
 	Mode    string `json:"mode,omitempty"`
+	// SkipIfVersionRunning=true 时，如果同一项目同一版本已有未结束的运行，
+	// 直接返回该运行，避免蓝信重复命令产生多个相同发版。
+	SkipIfVersionRunning bool `json:"skip_if_version_running,omitempty"`
+	// Trigger / RequestedBy 由受信任的调度器（例如蓝信 /release）传入，用于
+	// 在运行和审计里记录发起入口；管理台默认仍是 ui + 登录管理员。
+	Trigger     string `json:"trigger,omitempty"`
+	RequestedBy string `json:"requested_by,omitempty"`
 }
 
 // createReleaseV2Run 只有一个入口：项目 + 升级服务器 + 构建机。版本、tag、

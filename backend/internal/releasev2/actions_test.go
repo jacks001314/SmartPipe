@@ -49,6 +49,12 @@ func (f *fakeRepo) GetRun(_ context.Context, id string) (*Run, error) {
 	return &copyRun, nil
 }
 func (f *fakeRepo) ListRuns(context.Context, string, int) ([]Run, error) { return nil, nil }
+func (f *fakeRepo) GetReleaseV2RunByIdempotency(context.Context, string, string) (*Run, error) {
+	return nil, errors.New("not found")
+}
+func (f *fakeRepo) GetActiveReleaseV2RunByVersion(context.Context, string, string) (*Run, error) {
+	return nil, errors.New("not found")
+}
 func (f *fakeRepo) ListTargets(_ context.Context, runID string) ([]Target, error) {
 	return append([]Target(nil), f.targets[runID]...), nil
 }

@@ -3,8 +3,10 @@ package scheduler
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
@@ -21,6 +23,7 @@ type MemoryRepo struct {
 	claims       map[string]time.Time
 	replies      []chatReplyRecord
 	outputs      map[string]map[string]WorkerOutput
+	releaseWatch map[string]*ReleaseWatch
 	nextID       int
 	nextOutputID int64
 	now          func() time.Time
@@ -29,12 +32,13 @@ type MemoryRepo struct {
 // NewMemoryRepo 构造内存仓储。
 func NewMemoryRepo() *MemoryRepo {
 	return &MemoryRepo{
-		links:   map[string]Link{},
-		workers: map[string]*Worker{},
-		drafts:  map[string]*IssueDraft{},
-		claims:  map[string]time.Time{},
-		outputs: map[string]map[string]WorkerOutput{},
-		now:     time.Now,
+		links:        map[string]Link{},
+		workers:      map[string]*Worker{},
+		drafts:       map[string]*IssueDraft{},
+		claims:       map[string]time.Time{},
+		outputs:      map[string]map[string]WorkerOutput{},
+		releaseWatch: map[string]*ReleaseWatch{},
+		now:          time.Now,
 	}
 }
 
@@ -567,4 +571,105 @@ func (r *MemoryRepo) CountAutoIssueDrafts(ctx context.Context, projectID, chatID
 		}
 	}
 	return count, nil
+}
+
+func releaseWatchKey(runID, chatID, chatType, botID string) string {
+	return strings.Join([]string{strings.TrimSpace(runID), strings.TrimSpace(chatID),
+		firstNonEmpty(strings.TrimSpace(chatType), "group"), strings.TrimSpace(botID)}, "|")
+}
+
+// CreateReleaseWatch 登记一条发版通知；同一运行同一会话只保留首次登记。
+func (r *MemoryRepo) CreateReleaseWatch(ctx context.Context, w *ReleaseWatch) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if w == nil || strings.TrimSpace(w.RunID) == "" {
+		return fmt.Errorf("scheduler: release watch run_id is required")
+	}
+	if strings.TrimSpace(w.ChatID) == "" {
+		return fmt.Errorf("scheduler: release watch chat_id is required")
+	}
+	key := releaseWatchKey(w.RunID, w.ChatID, w.ChatType, w.BotID)
+	if _, ok := r.releaseWatch[key]; ok {
+		return nil
+	}
+	now := r.clock()
+	cp := *w
+	if cp.ChatType == "" {
+		cp.ChatType = "group"
+	}
+	cp.CreatedAt, cp.UpdatedAt = now, now
+	if r.releaseWatch == nil {
+		r.releaseWatch = map[string]*ReleaseWatch{}
+	}
+	r.releaseWatch[key] = &cp
+	return nil
+}
+
+// ListReleaseWatches 返回尚未到终态的发版观察。
+func (r *MemoryRepo) ListReleaseWatches(ctx context.Context, limit int) ([]*ReleaseWatch, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if limit <= 0 || limit > 500 {
+		limit = 100
+	}
+	out := make([]*ReleaseWatch, 0, len(r.releaseWatch))
+	for _, w := range r.releaseWatch {
+		if !releaseWatchActive(w.LastNotifiedStatus) {
+			continue
+		}
+		cp := *w
+		out = append(out, &cp)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].CreatedAt.Equal(out[j].CreatedAt) {
+			return releaseWatchKey(out[i].RunID, out[i].ChatID, out[i].ChatType, out[i].BotID) <
+				releaseWatchKey(out[j].RunID, out[j].ChatID, out[j].ChatType, out[j].BotID)
+		}
+		return out[i].CreatedAt.Before(out[j].CreatedAt)
+	})
+	if len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
+}
+
+// MarkReleaseWatchNotified 记录某个会话最近一次已发送的状态。
+func (r *MemoryRepo) MarkReleaseWatchNotified(ctx context.Context, runID, chatID, chatType, botID, status string, at time.Time) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	w := r.releaseWatch[releaseWatchKey(runID, chatID, chatType, botID)]
+	if w == nil {
+		return nil
+	}
+	if at.IsZero() {
+		at = r.clock()
+	}
+	w.LastNotifiedStatus = strings.TrimSpace(status)
+	w.UpdatedAt = at
+	return nil
+}
+
+// GetReleaseWatch 读取指定会话对某次发版的观察；不存在返回 nil, nil。
+func (r *MemoryRepo) GetReleaseWatch(ctx context.Context, runID, chatID, chatType, botID string) (*ReleaseWatch, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	w := r.releaseWatch[releaseWatchKey(runID, chatID, chatType, botID)]
+	if w == nil {
+		return nil, nil
+	}
+	cp := *w
+	return &cp, nil
+}
+
+// HasReleaseWatch 判断某次发版是否已经登记过任意会话的观察。
+func (r *MemoryRepo) HasReleaseWatch(ctx context.Context, runID string) (bool, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	runID = strings.TrimSpace(runID)
+	for _, w := range r.releaseWatch {
+		if strings.TrimSpace(w.RunID) == runID {
+			return true, nil
+		}
+	}
+	return false, nil
 }

@@ -168,16 +168,17 @@ func main() {
 	outputRoot := firstNonEmpty(os.Getenv("SCHEDULER_OUTPUT_DIR"), "/data/scheduler-outputs")
 
 	cfg := scheduler.Config{
-		MaxGlobal:     envInt("SCHEDULER_MAX_GLOBAL", 3),
-		MaxPerProject: envInt("SCHEDULER_MAX_PER_PROJECT", 2),
-		MaxAttempts:   envInt("SCHEDULER_MAX_ATTEMPTS", 3),
-		TurnTimeout:   time.Duration(envInt("SCHEDULER_TURN_TIMEOUT_MIN", 30)) * time.Minute,
-		PollInterval:  2 * time.Second,
-		Model:         os.Getenv("SMARTPIPE_MODEL"),
-		Effort:        os.Getenv("SMARTPIPE_MODEL_EFFORT"),
-		CodexPath:     os.Getenv("CODEX_PATH"),
-		CodexSandbox:  os.Getenv("SCHEDULER_CODEX_SANDBOX"),
-		OutputDir:     outputRoot,
+		MaxGlobal:            envInt("SCHEDULER_MAX_GLOBAL", 3),
+		MaxPerProject:        envInt("SCHEDULER_MAX_PER_PROJECT", 2),
+		MaxAttempts:          envInt("SCHEDULER_MAX_ATTEMPTS", 3),
+		TurnTimeout:          time.Duration(envInt("SCHEDULER_TURN_TIMEOUT_MIN", 30)) * time.Minute,
+		PollInterval:         2 * time.Second,
+		Model:                os.Getenv("SMARTPIPE_MODEL"),
+		Effort:               os.Getenv("SMARTPIPE_MODEL_EFFORT"),
+		CodexPath:            os.Getenv("CODEX_PATH"),
+		CodexSandbox:         os.Getenv("SCHEDULER_CODEX_SANDBOX"),
+		ReleaseWatchInterval: time.Duration(envInt("SCHEDULER_RELEASE_WATCH_SEC", 15)) * time.Second,
+		OutputDir:            outputRoot,
 	}
 	s, err := scheduler.New(cfg, scheduler.Deps{
 		Repo:      scheduler.NewPgRepo(st.DB()),
@@ -189,6 +190,7 @@ func main() {
 		Workspace: scheduler.NewGitWorkspace(workspaceRoot, repoCache, "git"),
 		Committer: scheduler.GitCommitter{GitBin: "git"},
 		VCS:       scheduler.NewHTTPVCS(adminURL, adminToken),
+		Releases:  scheduler.NewHTTPReleaseClient(adminURL, adminToken),
 		ModelEnv:  modelEnvFetcher(adminURL, adminToken),
 	})
 	if err != nil {

@@ -101,6 +101,12 @@ type Notifier interface {
 	SendGroup(ctx context.Context, botID, chatID, replyTo, text string, mentions []Mention) error
 }
 
+// ChatNotifier 是可选的按会话类型发送能力；测试假通知器只实现 SendGroup 时
+// 仍回退到群聊发送。
+type ChatNotifier interface {
+	SendChat(ctx context.Context, botID, chatType, targetID, replyTo, text string, mentions []Mention) error
+}
+
 // Resolver 由群/项目 ID 找到项目。
 type Resolver interface {
 	ByChat(ctx context.Context, chatID string) (*Project, error)
@@ -143,6 +149,8 @@ type Config struct {
 	HeartbeatInterval time.Duration
 	// HeartbeatTimeout 是判定执行器失联的阈值（默认 2 分钟）。
 	HeartbeatTimeout time.Duration
+	// ReleaseWatchInterval 检查蓝信发版运行状态变化的间隔（默认 15 秒）。
+	ReleaseWatchInterval time.Duration
 	// OutputDir 保存超过内联阈值的大段 Codex 输出；默认落在系统临时目录，
 	// 生产部署应显式指向持久卷。
 	OutputDir string
@@ -159,6 +167,8 @@ type Deps struct {
 	Workspace Workspace
 	Committer Committer
 	VCS       VCS
+	// Releases 可选：发版 v2 服务；挂载后支持蓝信 /release 并推送状态变化。
+	Releases ReleaseService
 	// ModelEnv 可选：按项目供应商返回 OPENAI_BASE_URL / OPENAI_API_KEY 等环境变量。
 	ModelEnv func(ctx context.Context, projectID, providerID string) ([]string, error)
 }
@@ -183,6 +193,7 @@ type Scheduler struct {
 	workspace Workspace
 	committer Committer
 	vcs       VCS
+	releases  ReleaseService
 	modelEnv  func(ctx context.Context, projectID, providerID string) ([]string, error)
 
 	wake        chan struct{}
@@ -228,6 +239,9 @@ func New(cfg Config, deps Deps) (*Scheduler, error) {
 	if cfg.HeartbeatTimeout <= 0 {
 		cfg.HeartbeatTimeout = 2 * time.Minute
 	}
+	if cfg.ReleaseWatchInterval <= 0 {
+		cfg.ReleaseWatchInterval = 15 * time.Second
+	}
 	return &Scheduler{
 		cfg:         cfg,
 		startedAt:   time.Now(),
@@ -240,6 +254,7 @@ func New(cfg Config, deps Deps) (*Scheduler, error) {
 		workspace:   deps.Workspace,
 		committer:   deps.Committer,
 		vcs:         deps.VCS,
+		releases:    deps.Releases,
 		modelEnv:    deps.ModelEnv,
 		wake:        make(chan struct{}, 1),
 		now:         time.Now,
@@ -268,6 +283,8 @@ func (s *Scheduler) Run(ctx context.Context) error {
 	defer ticker.Stop()
 	reconcile := time.NewTicker(s.cfg.ReconcileInterval)
 	defer reconcile.Stop()
+	releaseWatch := time.NewTicker(s.cfg.ReleaseWatchInterval)
+	defer releaseWatch.Stop()
 	for {
 		if err := s.DispatchOnce(ctx); err != nil {
 			log.Printf("[scheduler] dispatch: %v", err)
@@ -280,6 +297,10 @@ func (s *Scheduler) Run(ctx context.Context) error {
 		case <-reconcile.C:
 			if err := s.Reconcile(ctx); err != nil {
 				log.Printf("[scheduler] reconcile: %v", err)
+			}
+		case <-releaseWatch.C:
+			if err := s.WatchReleases(ctx); err != nil {
+				log.Printf("[scheduler] release watch: %v", err)
 			}
 		case <-s.wake:
 		}
@@ -424,6 +445,9 @@ func (s *Scheduler) HandleMessage(ctx context.Context, msg Inbound) error {
 		}
 	}
 
+	if handled, releaseErr := s.answerReleaseCommand(ctx, p, msg); handled {
+		return releaseErr
+	}
 	if handled, draftErr := s.answerIssueDraft(ctx, p, msg); handled {
 		return draftErr
 	}
@@ -1414,17 +1438,28 @@ func (s *Scheduler) closeWorker(ctx context.Context, w *Worker, reason string) {
 }
 
 func (s *Scheduler) notify(ctx context.Context, botID, chatID, replyTo, text string, mentions ...Mention) error {
-	if strings.TrimSpace(chatID) == "" || strings.TrimSpace(text) == "" {
+	return s.sendChat(ctx, botID, "group", chatID, replyTo, text, mentions...)
+}
+
+// sendChat 按会话类型发送；默认仍走 SendGroup，保持现有假通知器兼容。
+func (s *Scheduler) sendChat(ctx context.Context, botID, chatType, targetID, replyTo, text string, mentions ...Mention) error {
+	if strings.TrimSpace(targetID) == "" || strings.TrimSpace(text) == "" {
 		return nil
 	}
 	if s.notifier == nil {
 		return nil
 	}
 	text = clamp(strings.TrimSpace(text), groupMessageLimit)
-	if err := s.notifier.SendGroup(ctx, botID, chatID, replyTo, text, dedupeMentions(mentions)); err != nil {
+	var err error
+	if chatNotifier, ok := s.notifier.(ChatNotifier); ok {
+		err = chatNotifier.SendChat(ctx, botID, firstNonEmpty(chatType, "group"), targetID, replyTo, text, dedupeMentions(mentions))
+	} else {
+		err = s.notifier.SendGroup(ctx, botID, targetID, replyTo, text, dedupeMentions(mentions))
+	}
+	if err != nil {
 		return err
 	}
-	_ = s.repo.RecordChatReply(ctx, chatID, botID, s.now())
+	_ = s.repo.RecordChatReply(ctx, targetID, botID, s.now())
 	return nil
 }
 

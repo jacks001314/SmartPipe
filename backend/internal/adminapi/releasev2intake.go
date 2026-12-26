@@ -3,6 +3,7 @@ package adminapi
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -126,6 +127,54 @@ func (a *API) createReleaseV2RunFromIntake(c iris.Context, in releaseV2RunReques
 		a.fail(c, err)
 		return
 	}
+	// 蓝信入口只接受服务端配置的自动派生输入，忽略请求里指定的执行器、
+	// 升级服务器和构建模式，避免群成员绕过项目发版配置选择非预期构建机或渠道。
+	if strings.EqualFold(strings.TrimSpace(in.Trigger), "lanxin") {
+		in.Mode = string(releasev2.ModePublish)
+		in.SkipIfVersionRunning = true
+		in.ExecutorIDs = nil
+		in.UpdateServerIDs = nil
+		bodyKey := strings.TrimSpace(in.IdempotencyKey)
+		in.IdempotencyKey = ""
+		if id := strings.TrimSpace(c.GetHeader("Idempotency-Key")); id != "" {
+			in.IdempotencyKey = id
+		} else {
+			in.IdempotencyKey = bodyKey
+		}
+	}
+	// 幂等键命中的运行直接返回，必须在 prepareReleaseVersion 之前检查：
+	// 首次创建可能已经提交版本文件并打了 tag，重复请求不能再计算一次版本提交。
+	if key := strings.TrimSpace(in.IdempotencyKey); key != "" {
+		existing, lookupErr := a.releaseV2.GetRunByIdempotency(ctx, project.ID, key)
+		if lookupErr == nil {
+			c.StatusCode(http.StatusAccepted)
+			_ = c.JSON(envelope{Data: existing})
+			return
+		}
+		if !errors.Is(lookupErr, store.ErrNotFound) {
+			a.fail(c, lookupErr)
+			return
+		}
+	}
+	// 蓝信等同版本重复命令（例如改了 message_id 但用户连点两次）不应产生
+	// 多个并行发版：同一项目同一版本已有未结束运行时直接复用并返回。
+	if in.SkipIfVersionRunning && strings.TrimSpace(in.Version) != "" {
+		if version, verr := releasev2.NormalizeVersion(in.Version); verr == nil {
+			existing, lookupErr := a.releaseV2.GetActiveRunByVersion(ctx, project.ID, version)
+			if lookupErr == nil {
+				c.StatusCode(http.StatusAccepted)
+				_ = c.JSON(envelope{Data: existing})
+				return
+			}
+			if !errors.Is(lookupErr, store.ErrNotFound) {
+				a.fail(c, lookupErr)
+				return
+			}
+		}
+	}
+	// 同一消息的并发重推可能在幂等预检之后同时走到 CreateRun；届时由
+	// (project_id, idempotency_key) 唯一索引兜底，下面拿到已存在运行后直接返回，
+	// 不再重复写版本事件、启动发布 Agent 或修改升级服务器配置。
 	preview, err := a.resolveReleasePreview(ctx, project, releasePreviewOptions{Version: in.Version})
 	if err != nil {
 		c.StatusCode(http.StatusUnprocessableEntity)
@@ -179,8 +228,9 @@ func (a *API) createReleaseV2RunFromIntake(c iris.Context, in releaseV2RunReques
 	if strings.EqualFold(strings.TrimSpace(in.Mode), string(releasev2.ModeBuildOnly)) {
 		mode = releasev2.ModeBuildOnly
 	}
+	trigger, requestedBy := releaseV2Attribution(in, a.actor(c))
 	plan, err := a.releaseV2.CreatePlan(ctx, releasev2.PlanRequest{
-		ProjectID: project.ID, RequestedBy: a.actor(c), Trigger: "ui",
+		ProjectID: project.ID, RequestedBy: requestedBy, Trigger: trigger,
 		Mode: mode, Version: preview.Version, BuildVersion: preview.BuildVersion,
 		Tag: preview.Tag, Channel: channels[0], Repo: preview.Repo, Branch: preview.Branch,
 		Commit: preview.Commit, ResolvedCommit: preview.Commit, ProfileSHA256: profileHash,
@@ -190,15 +240,29 @@ func (a *API) createReleaseV2RunFromIntake(c iris.Context, in releaseV2RunReques
 		a.releaseV2Error(c, err)
 		return
 	}
-	run, err := a.releaseV2.CreateRun(ctx, plan.ID, in.IdempotencyKey, a.actor(c))
+	run, err := a.releaseV2.CreateRun(ctx, plan.ID, in.IdempotencyKey, requestedBy)
 	if err != nil {
+		// 同一项目同一版本由两条不同消息并发触发时，唯一索引会拦下第二个
+		// CreateRun；此时直接返回已存在的运行，保证两个群都走复用路径。
+		if in.SkipIfVersionRunning {
+			if existing, lookupErr := a.releaseV2.GetActiveRunByVersion(ctx, project.ID, preview.Version); lookupErr == nil {
+				c.StatusCode(http.StatusAccepted)
+				_ = c.JSON(envelope{Data: existing})
+				return
+			}
+		}
 		a.releaseV2Error(c, err)
+		return
+	}
+	if key := strings.TrimSpace(in.IdempotencyKey); key != "" && run != nil && run.PlanID != plan.ID {
+		c.StatusCode(http.StatusAccepted)
+		_ = c.JSON(envelope{Data: run})
 		return
 	}
 	if prep != nil {
 		branch := firstNonEmpty(project.GitHubDefaultBranch, "main")
 		_ = a.store.AppendEvent(ctx, releasev2.Event{
-			RunID: run.ID, Actor: a.actor(c), Kind: "release.version_bumped",
+			RunID: run.ID, Actor: requestedBy, Kind: "release.version_bumped",
 			Summary: fmt.Sprintf("%s 已写入 %s 并打 tag %s", prep.Version, branch, prep.Tag),
 			Detail: map[string]any{
 				"version": prep.Version, "tag": prep.Tag, "commit": prep.Commit,
@@ -235,7 +299,7 @@ func (a *API) createReleaseV2RunFromIntake(c iris.Context, in releaseV2RunReques
 	}
 	if err := a.freezeReleaseSource(ctx, run, project); err != nil {
 		message := "源码冻结失败: " + err.Error()
-		_, _ = a.releaseV2.CancelRun(ctx, run.ID, a.actor(c), message)
+		_, _ = a.releaseV2.CancelRun(ctx, run.ID, firstNonEmpty(requestedBy, "system"), message)
 		c.StatusCode(http.StatusBadGateway)
 		_ = c.JSON(envelope{Err: &apiError{Code: "source_freeze_failed", Message: message}})
 		return
@@ -247,6 +311,7 @@ func (a *API) createReleaseV2RunFromIntake(c iris.Context, in releaseV2RunReques
 	a.audit(ctx, c, "release.v2.intake", "release_run_v2", run.ID, &pid, "ok", map[string]any{
 		"version": run.Version, "tag": run.Tag, "commit": run.ResolvedCommit, "mode": run.Mode,
 		"executors": executorIDs, "update_servers": serverIDs,
+		"trigger": trigger, "requested_by": requestedBy,
 	})
 	if run.Mode != releasev2.ModeBuildOnly {
 		a.launchReleaseAgentForRun(ctx, run.ID, project, "auto")
@@ -691,4 +756,18 @@ func renderReleaseTemplate(template string, preview *releaseV2Preview, commitDat
 		out = strings.ReplaceAll(out, key, value)
 	}
 	return out
+}
+
+// releaseV2Attribution 解析发版入口和发起人。管理台调用默认 ui + 当前登录人；
+// 调度器（例如蓝信 /release）会显式传入 trigger 和 requested_by。
+func releaseV2Attribution(in releaseV2RunRequest, fallbackActor string) (trigger, requestedBy string) {
+	trigger = strings.TrimSpace(in.Trigger)
+	if trigger == "" {
+		trigger = "ui"
+	}
+	requestedBy = strings.TrimSpace(in.RequestedBy)
+	if requestedBy == "" {
+		requestedBy = fallbackActor
+	}
+	return trigger, requestedBy
 }

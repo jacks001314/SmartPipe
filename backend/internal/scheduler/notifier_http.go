@@ -29,10 +29,18 @@ func NewHTTPNotifier(baseURL, token string) *HTTPNotifier {
 
 // SendGroup 发送群消息；mentions 交给 bot 用蓝信 reminder.userIds 原生 @。
 func (n *HTTPNotifier) SendGroup(ctx context.Context, botID, chatID, replyTo, text string, mentions []Mention) error {
+	return n.SendChat(ctx, botID, "group", chatID, replyTo, text, mentions)
+}
+
+// SendChat 按会话类型发送消息；group 走群聊，其余按私聊处理。
+func (n *HTTPNotifier) SendChat(ctx context.Context, botID, chatType, targetID, replyTo, text string, mentions []Mention) error {
+	if strings.TrimSpace(chatType) == "" {
+		chatType = "group"
+	}
 	payload := map[string]any{
 		"botId":    botID,
-		"chatType": "group",
-		"targetId": chatID,
+		"chatType": chatType,
+		"targetId": targetID,
 		"text":     text,
 	}
 	if replyTo != "" {

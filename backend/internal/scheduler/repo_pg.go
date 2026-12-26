@@ -680,3 +680,100 @@ WHERE project_id=$1 AND chat_id=$2 AND auto=true AND created_at >= $3`, projectI
 	}
 	return count, nil
 }
+
+// CreateReleaseWatch 登记一次发版运行在某个会话的通知；同一运行同一会话幂等。
+func (r *PgRepo) CreateReleaseWatch(ctx context.Context, w *ReleaseWatch) error {
+	if w == nil || strings.TrimSpace(w.RunID) == "" {
+		return fmt.Errorf("scheduler: release watch run_id is required")
+	}
+	if strings.TrimSpace(w.ChatID) == "" {
+		return fmt.Errorf("scheduler: release watch chat_id is required")
+	}
+	_, err := r.db.ExecContext(ctx, `
+INSERT INTO scheduler_release_watches
+(run_id, project_id, project_name, bot_id, chat_id, chat_type, sender_id, sender_name,
+ version, tag, last_notified_status)
+VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
+ON CONFLICT (run_id, chat_type, chat_id, bot_id) DO NOTHING`,
+		strings.TrimSpace(w.RunID), w.ProjectID, w.ProjectName, strings.TrimSpace(w.BotID),
+		strings.TrimSpace(w.ChatID), firstNonEmpty(w.ChatType, "group"), w.SenderID, w.SenderName,
+		w.Version, w.Tag, w.LastNotifiedStatus)
+	if err != nil {
+		return fmt.Errorf("scheduler: create release watch: %w", err)
+	}
+	return nil
+}
+
+// ListReleaseWatches 返回仍在推进的发版运行；终态状态不再轮询。
+func (r *PgRepo) ListReleaseWatches(ctx context.Context, limit int) ([]*ReleaseWatch, error) {
+	if limit <= 0 || limit > 500 {
+		limit = 100
+	}
+	rows, err := r.db.QueryContext(ctx, `
+SELECT run_id, project_id, project_name, bot_id, chat_id, chat_type, sender_id, sender_name,
+       version, tag, last_notified_status, created_at, updated_at
+  FROM scheduler_release_watches
+ WHERE last_notified_status NOT IN ('published','built','failed','cancelled','missing')
+ ORDER BY created_at ASC, run_id ASC, chat_type ASC, chat_id ASC, bot_id ASC LIMIT $1`, limit)
+	if err != nil {
+		return nil, fmt.Errorf("scheduler: list release watches: %w", err)
+	}
+	defer rows.Close()
+	out := make([]*ReleaseWatch, 0)
+	for rows.Next() {
+		var w ReleaseWatch
+		if err := rows.Scan(&w.RunID, &w.ProjectID, &w.ProjectName, &w.BotID, &w.ChatID, &w.ChatType,
+			&w.SenderID, &w.SenderName, &w.Version, &w.Tag, &w.LastNotifiedStatus, &w.CreatedAt, &w.UpdatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, &w)
+	}
+	return out, rows.Err()
+}
+
+// MarkReleaseWatchNotified 记录某个会话最近一次已发送的状态。
+func (r *PgRepo) MarkReleaseWatchNotified(ctx context.Context, runID, chatID, chatType, botID, status string, at time.Time) error {
+	if at.IsZero() {
+		at = time.Now()
+	}
+	_, err := r.db.ExecContext(ctx, `
+UPDATE scheduler_release_watches SET last_notified_status=$5, updated_at=$6
+ WHERE run_id=$1 AND chat_type=$2 AND chat_id=$3 AND bot_id=$4`,
+		strings.TrimSpace(runID), firstNonEmpty(chatType, "group"), strings.TrimSpace(chatID),
+		strings.TrimSpace(botID), strings.TrimSpace(status), at)
+	if err != nil {
+		return fmt.Errorf("scheduler: mark release watch notified: %w", err)
+	}
+	return nil
+}
+
+// GetReleaseWatch 读取指定会话对某次发版的观察；不存在返回 nil, nil。
+func (r *PgRepo) GetReleaseWatch(ctx context.Context, runID, chatID, chatType, botID string) (*ReleaseWatch, error) {
+	var w ReleaseWatch
+	err := r.db.QueryRowContext(ctx, `
+SELECT run_id, project_id, project_name, bot_id, chat_id, chat_type, sender_id, sender_name,
+       version, tag, last_notified_status, created_at, updated_at
+  FROM scheduler_release_watches
+ WHERE run_id=$1 AND chat_type=$2 AND chat_id=$3 AND bot_id=$4`,
+		strings.TrimSpace(runID), firstNonEmpty(chatType, "group"), strings.TrimSpace(chatID), strings.TrimSpace(botID)).
+		Scan(&w.RunID, &w.ProjectID, &w.ProjectName, &w.BotID, &w.ChatID, &w.ChatType,
+			&w.SenderID, &w.SenderName, &w.Version, &w.Tag, &w.LastNotifiedStatus, &w.CreatedAt, &w.UpdatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &w, nil
+}
+
+// HasReleaseWatch 判断某次发版是否已经登记过任意会话的观察。
+func (r *PgRepo) HasReleaseWatch(ctx context.Context, runID string) (bool, error) {
+	var exists bool
+	err := r.db.QueryRowContext(ctx, `
+SELECT EXISTS (SELECT 1 FROM scheduler_release_watches WHERE run_id=$1)`, strings.TrimSpace(runID)).Scan(&exists)
+	if err != nil {
+		return false, err
+	}
+	return exists, nil
+}

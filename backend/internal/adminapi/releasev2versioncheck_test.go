@@ -63,3 +63,19 @@ func TestVersionWarningsNameEveryService(t *testing.T) {
 		}
 	}
 }
+
+func TestReleaseV2AttributionDefaultsToUI(t *testing.T) {
+	trigger, requestedBy := releaseV2Attribution(releaseV2RunRequest{}, "alice")
+	if trigger != "ui" || requestedBy != "alice" {
+		t.Fatalf("got (%q, %q), want (ui, alice)", trigger, requestedBy)
+	}
+}
+
+func TestReleaseV2AttributionKeepsLanxinActor(t *testing.T) {
+	trigger, requestedBy := releaseV2Attribution(releaseV2RunRequest{
+		Trigger: "lanxin", RequestedBy: "lanxin:u1(张三) bot=bot-1",
+	}, "admin")
+	if trigger != "lanxin" || requestedBy != "lanxin:u1(张三) bot=bot-1" {
+		t.Fatalf("got (%q, %q)", trigger, requestedBy)
+	}
+}
