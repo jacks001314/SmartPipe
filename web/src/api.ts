@@ -203,9 +203,9 @@ export const api = {
   addProviderModel: (id: string, modelId: string) =>
     request<ProviderModel>("/model-providers/" + id + "/models", { method: "POST", body: { model_id: modelId } }),
   setProviderModelEnabled: (id: string, modelId: string, enabled: boolean) =>
-    request<ProviderModel>("/model-providers/" + id + "/models/" + encodeURIComponent(modelId) + "/enabled", { method: "POST", body: { enabled } }),
+    request<ProviderModel>("/model-providers/" + encodeURIComponent(id) + "/models/enabled", { method: "POST", body: { model_id: modelId, enabled } }),
   deleteProviderModel: (id: string, modelId: string) =>
-    request<void>("/model-providers/" + id + "/models/" + encodeURIComponent(modelId), { method: "DELETE" }),
+    request<void>("/model-providers/" + encodeURIComponent(id) + "/models", { method: "DELETE", body: { model_id: modelId } }),
   refreshProviderModels: (id: string) =>
     request<{ provider: ModelProvider; count: number }>("/model-providers/" + id + "/models/refresh", { method: "POST" }),
   getModelDefault: () => request<ModelDefault>("/model-default"),

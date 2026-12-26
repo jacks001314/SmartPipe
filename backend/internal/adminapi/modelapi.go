@@ -35,7 +35,9 @@ func (a *API) registerModels(party iris.Party) {
 	party.Get("/model-providers/{id}/runtime", a.modelProviderRuntime)
 	party.Post("/model-providers/{id}/models", a.addProviderModel)
 	party.Post("/model-providers/{id}/models/refresh", a.refreshProviderModels)
+	party.Post("/model-providers/{id}/models/enabled", a.setProviderModelEnabledByBody)
 	party.Post("/model-providers/{id}/models/{model}/enabled", a.setProviderModelEnabled)
+	party.Delete("/model-providers/{id}/models", a.deleteProviderModelByBody)
 	party.Delete("/model-providers/{id}/models/{model}", a.deleteProviderModel)
 	party.Get("/model-default", a.getModelDefault)
 	party.Put("/model-default", a.putModelDefault)
@@ -237,9 +239,25 @@ func (a *API) addProviderModel(c iris.Context) {
 	_ = c.JSON(envelope{Data: m})
 }
 
+// setProviderModelEnabledByBody 通过 JSON 接收模型 ID，避免含 / 的模型 ID 被 Iris 拆成多个路径段。
+func (a *API) setProviderModelEnabledByBody(c iris.Context) {
+	var in struct {
+		ModelID string `json:"model_id"`
+		Enabled bool   `json:"enabled"`
+	}
+	if err := decodeBody(c, &in); err != nil {
+		a.badRequest(c, "请求体不是合法 JSON")
+		return
+	}
+	modelID := strings.TrimSpace(in.ModelID)
+	if modelID == "" {
+		a.badRequest(c, "model_id 不能为空")
+		return
+	}
+	a.applyProviderModelEnabled(c, c.Params().Get("id"), modelID, in.Enabled)
+}
+
 func (a *API) setProviderModelEnabled(c iris.Context) {
-	id := c.Params().Get("id")
-	modelID := c.Params().Get("model")
 	var in struct {
 		Enabled bool `json:"enabled"`
 	}
@@ -247,13 +265,17 @@ func (a *API) setProviderModelEnabled(c iris.Context) {
 		a.badRequest(c, "请求体不是合法 JSON")
 		return
 	}
+	a.applyProviderModelEnabled(c, c.Params().Get("id"), c.Params().Get("model"), in.Enabled)
+}
+
+func (a *API) applyProviderModelEnabled(c iris.Context, id, modelID string, enabled bool) {
 	ctx := c.Request().Context()
-	m, err := a.store.SetProviderModelEnabled(ctx, id, modelID, in.Enabled)
+	m, err := a.store.SetProviderModelEnabled(ctx, id, modelID, enabled)
 	if err != nil {
 		a.fail(c, err)
 		return
 	}
-	if in.Enabled {
+	if enabled {
 		if err := a.ensureModelProfile(ctx, c, id, modelID); err != nil {
 			a.fail(c, err)
 			return
@@ -262,21 +284,40 @@ func (a *API) setProviderModelEnabled(c iris.Context) {
 		a.fail(c, err)
 		return
 	}
-	a.audit(c.Request().Context(), c, "model.catalog.enabled", "model_provider", id, nil, "ok",
-		map[string]any{"model": modelID, "enabled": in.Enabled})
+	a.audit(ctx, c, "model.catalog.enabled", "model_provider", id, nil, "ok",
+		map[string]any{"model": modelID, "enabled": enabled})
 	_ = c.JSON(envelope{Data: m})
 }
 
+// deleteProviderModelByBody 通过 JSON 接收模型 ID，避免含 / 的模型 ID 被 Iris 拆成多个路径段。
+func (a *API) deleteProviderModelByBody(c iris.Context) {
+	var in struct {
+		ModelID string `json:"model_id"`
+	}
+	if err := decodeBody(c, &in); err != nil {
+		a.badRequest(c, "请求体不是合法 JSON")
+		return
+	}
+	modelID := strings.TrimSpace(in.ModelID)
+	if modelID == "" {
+		a.badRequest(c, "model_id 不能为空")
+		return
+	}
+	a.applyDeleteProviderModel(c, c.Params().Get("id"), modelID)
+}
+
 func (a *API) deleteProviderModel(c iris.Context) {
-	id := c.Params().Get("id")
-	modelID := c.Params().Get("model")
+	a.applyDeleteProviderModel(c, c.Params().Get("id"), c.Params().Get("model"))
+}
+
+func (a *API) applyDeleteProviderModel(c iris.Context, id, modelID string) {
 	ctx := c.Request().Context()
 	if err := a.store.DeleteProviderModel(ctx, id, modelID); err != nil {
 		a.fail(c, err)
 		return
 	}
 	a.purgeModelProfiles(ctx, c, id, modelID)
-	a.audit(c.Request().Context(), c, "model.catalog.delete", "model_provider", id, nil, "ok",
+	a.audit(ctx, c, "model.catalog.delete", "model_provider", id, nil, "ok",
 		map[string]any{"model": modelID})
 	c.StatusCode(http.StatusNoContent)
 }
