@@ -182,21 +182,44 @@ func TestDiffSkipsExcludedPaths(t *testing.T) {
 	}
 }
 
-func TestApplyEnvOverridesScrubsSensitiveKeys(t *testing.T) {
+func lastEnvValue(env []string, key string) (string, bool) {
+	value, found := "", false
+	for _, entry := range env {
+		k, v, ok := strings.Cut(entry, "=")
+		if ok && k == key {
+			value, found = v, true
+		}
+	}
+	return value, found
+}
+
+func TestChildEnvScrubsSensitiveKeysAndAppliesOverrides(t *testing.T) {
 	t.Setenv("SMARTPIPE_MASTER_KEY", "secret-value")
 	t.Setenv("OPENAI_BASE_URL", "http://old")
-	restore := applyEnvOverrides([]string{"OPENAI_BASE_URL=http://new"})
-	if got := os.Getenv("SMARTPIPE_MASTER_KEY"); got != "" {
+	env := childEnv([]string{"OPENAI_BASE_URL=http://new", "OPENAI_API_KEY=test-key"})
+
+	if got, _ := lastEnvValue(env, "SMARTPIPE_MASTER_KEY"); got != "" {
 		t.Fatalf("sensitive key leaked to codex env: %q", got)
 	}
-	if got := os.Getenv("OPENAI_BASE_URL"); got != "http://new" {
+	if got, _ := lastEnvValue(env, "OPENAI_BASE_URL"); got != "http://new" {
 		t.Fatalf("override not applied: %q", got)
 	}
-	restore()
+	if got, _ := lastEnvValue(env, "OPENAI_API_KEY"); got != "test-key" {
+		t.Fatalf("api key not applied: %q", got)
+	}
+	// 父进程环境不能被改写，否则并发会话会互相覆盖。
 	if got := os.Getenv("SMARTPIPE_MASTER_KEY"); got != "secret-value" {
-		t.Fatalf("sensitive key not restored: %q", got)
+		t.Fatalf("parent sensitive key changed: %q", got)
 	}
 	if got := os.Getenv("OPENAI_BASE_URL"); got != "http://old" {
-		t.Fatalf("override not restored: %q", got)
+		t.Fatalf("parent override changed: %q", got)
+	}
+}
+
+func TestChildEnvAlwaysScrubsSensitiveKeys(t *testing.T) {
+	t.Setenv("SMARTPIPE_MASTER_KEY", "secret-value")
+	env := childEnv([]string{"SMARTPIPE_MASTER_KEY=explicit"})
+	if got, _ := lastEnvValue(env, "SMARTPIPE_MASTER_KEY"); got != "" {
+		t.Fatalf("sensitive key must always be scrubbed, got %q", got)
 	}
 }

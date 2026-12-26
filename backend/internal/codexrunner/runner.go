@@ -18,7 +18,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
-	"sync"
 	"time"
 
 	codex "github.com/pmenglund/codex-sdk-go"
@@ -97,12 +96,8 @@ type Result struct {
 	TimedOut      bool   `json:"timed_out"`
 }
 
-var envMu sync.Mutex
-
-// applyEnvOverrides 把 KEY=VALUE 写入当前进程环境，返回恢复函数。
-// 调用方串行执行，避免并发会话互相覆盖。
 // sensitiveEnvKeys 是只给调度器自己用的凭据。Codex 子进程会继承父进程环境，
-// 这些变量必须在 turn 期间摘掉，避免模型通过 shell 读到主密钥或服务令牌。
+// 这些变量必须对子进程置空，避免模型通过 shell 读到主密钥或服务令牌。
 var sensitiveEnvKeys = []string{
 	"SMARTPIPE_MASTER_KEY",
 	"SMARTPIPE_DSN",
@@ -117,42 +112,17 @@ var sensitiveEnvKeys = []string{
 	"SMARTPIPE_FRP_TOKEN",
 }
 
-func applyEnvOverrides(env []string) func() {
-	envMu.Lock()
-	type oldValue struct {
-		value string
-		set   bool
-	}
-	saved := map[string]oldValue{}
-	remember := func(key string) {
-		if _, seen := saved[key]; seen {
-			return
-		}
-		v, exists := os.LookupEnv(key)
-		saved[key] = oldValue{value: v, set: exists}
-	}
-	for _, entry := range env {
-		key, value, ok := strings.Cut(entry, "=")
-		if !ok || strings.TrimSpace(key) == "" {
-			continue
-		}
-		remember(key)
-		_ = os.Setenv(key, value)
-	}
+// childEnv 构造传给 codex 子进程的完整环境：继承父进程环境，再把 spec 显式
+// 传入的 KEY=VALUE 追加在后面覆盖同名项，并把敏感变量置空。Go 的 exec 对
+// 重复的环境键只保留最后一项，因此无需改写调度器自己的进程环境——多个会话
+// 可以并发运行，不会因为全局环境锁互相阻塞。
+func childEnv(env []string) []string {
+	out := append([]string(nil), os.Environ()...)
+	out = append(out, env...)
 	for _, key := range sensitiveEnvKeys {
-		remember(key)
-		_ = os.Unsetenv(key)
+		out = append(out, key+"=")
 	}
-	return func() {
-		for key, old := range saved {
-			if old.set {
-				_ = os.Setenv(key, old.value)
-			} else {
-				_ = os.Unsetenv(key)
-			}
-		}
-		envMu.Unlock()
-	}
+	return out
 }
 
 func (s Spec) validate() error {
@@ -192,15 +162,14 @@ func Run(ctx context.Context, spec Spec) (*Result, error) {
 	logger := slog.New(slog.NewTextHandler(logs, &slog.HandlerOptions{Level: slog.LevelWarn}))
 
 	started := time.Now()
-	// SDK 会把 spec.Env 追加在 os.Environ 之后；同名变量在子进程里可能取到旧值。
-	// 这里先把覆盖项写进当前进程环境，保证配置台的供应商地址与密钥优先生效。
-	restoreEnv := applyEnvOverrides(spec.Env)
-	defer restoreEnv()
+	// 把完整子进程环境一次性交给 SDK：配置台的供应商地址与密钥以子进程环境生效，
+	// 同时敏感变量对子进程置空，不影响其它并发会话。
+	spawnEnv := childEnv(spec.Env)
 	client, err := codex.New(runCtx, codex.Options{
 		CompatibilityPolicy: compatibilityPolicy(spec.Compatibility),
 		Spawn: codex.SpawnOptions{
 			CodexPath:       strings.TrimSpace(spec.CodexPath),
-			Env:             spec.Env,
+			Env:             spawnEnv,
 			Stderr:          logs,
 			ConfigOverrides: append(modelConfigOverrides(spec.Env), spec.ConfigOverrides...),
 		},

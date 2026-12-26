@@ -134,11 +134,14 @@ type Config struct {
 	MaxGlobal     int
 	MaxPerProject int
 	TurnTimeout   time.Duration
-	PollInterval  time.Duration
-	MaxAttempts   int
-	Model         string
-	Effort        string
-	CodexPath     string
+	// MessageTimeout 是单条消息从调度到收尾的总时限，必须覆盖 TurnTimeout。
+	// 不设置时默认取 TurnTimeout + 5 分钟。
+	MessageTimeout time.Duration
+	PollInterval   time.Duration
+	MaxAttempts    int
+	Model          string
+	Effort         string
+	CodexPath      string
 	// CodexSandbox 是 Codex 内层沙箱模式；容器部署用 danger-full-access，
 	// 由容器本身承担隔离，宿主机部署可以留空走 workspace-write。
 	CodexSandbox    string
@@ -221,6 +224,9 @@ func New(cfg Config, deps Deps) (*Scheduler, error) {
 	if cfg.TurnTimeout <= 0 {
 		cfg.TurnTimeout = 30 * time.Minute
 	}
+	if cfg.MessageTimeout <= 0 {
+		cfg.MessageTimeout = cfg.TurnTimeout + 5*time.Minute
+	}
 	if cfg.PollInterval <= 0 {
 		cfg.PollInterval = 2 * time.Second
 	}
@@ -266,6 +272,28 @@ func New(cfg Config, deps Deps) (*Scheduler, error) {
 // Wait 等待当前已启动的轮次结束（测试与优雅退出用）。
 func (s *Scheduler) Wait() { s.running.Wait() }
 
+const settleTimeout = 10 * time.Second
+
+// settleContext 返回一个不受原 ctx 取消影响的短超时上下文，用于失败收尾。
+// 主处理链路超时后原 ctx 已经过期，拿它写状态或发通知会立即失败，消息就会
+// 永远停在 processing。
+func settleContext(parent context.Context) (context.Context, context.CancelFunc) {
+	if parent == nil {
+		parent = context.Background()
+	}
+	return context.WithTimeout(context.WithoutCancel(parent), settleTimeout)
+}
+
+func hasBaseURL(env []string) bool {
+	for _, kv := range env {
+		key, value, ok := strings.Cut(kv, "=")
+		if ok && strings.TrimSpace(key) == "OPENAI_BASE_URL" && strings.TrimSpace(value) != "" {
+			return true
+		}
+	}
+	return false
+}
+
 // Wake 立即触发一次调度（新任务入队后调用）。
 func (s *Scheduler) Wake() {
 	select {
@@ -309,7 +337,11 @@ func (s *Scheduler) Run(ctx context.Context) error {
 
 // Reconcile 补齐漏掉的 GitHub 事件：Issue 已关闭但 worker 还挂着时直接收尾。
 // webhook 可能因为网络或部署重启丢失，这一步保证 worker 不会永远占着名额。
+// 同时清理超过消息总时限仍停在 processing 的历史消息。
 func (s *Scheduler) Reconcile(ctx context.Context) error {
+	if err := s.reconcileStaleMessages(ctx); err != nil {
+		log.Printf("[scheduler] reconcile stale messages: %v", err)
+	}
 	workers, err := s.repo.ListWorkers(ctx)
 	if err != nil {
 		return err
@@ -339,6 +371,43 @@ func (s *Scheduler) Reconcile(ctx context.Context) error {
 	return nil
 }
 
+// reconcileStaleMessages 把超过消息总时限仍停在 processing 的消息标为失败。
+// 阈值取 MessageTimeout + 5 分钟，确保不会误伤仍在正常执行的消息。
+func (s *Scheduler) reconcileStaleMessages(ctx context.Context) error {
+	messages, err := s.repo.ListMessages(ctx, 200)
+	if err != nil {
+		return err
+	}
+	cutoff := s.now().Add(-s.messageTimeout() - 5*time.Minute)
+	reason := "消息处理超时，调度器已标记为失败"
+	for _, m := range messages {
+		if m.Status != "processing" || m.UpdatedAt.After(cutoff) {
+			continue
+		}
+		if err := s.repo.MarkMessageFailedIfPending(ctx, m.PlatformMessageID, reason); err != nil {
+			log.Printf("[scheduler] reconcile stale message %s: %v", m.PlatformMessageID, err)
+		}
+	}
+	return nil
+}
+
+func (s *Scheduler) messageTimeout() time.Duration {
+	if s.cfg.MessageTimeout > 0 {
+		return s.cfg.MessageTimeout
+	}
+	return s.cfg.TurnTimeout + 5*time.Minute
+}
+
+// claimTTL 让消息去重认领的有效期覆盖整条消息的处理时限，避免超时前被别的
+// 实例重复认领。至少保留 30 分钟。
+func (s *Scheduler) claimTTL() time.Duration {
+	ttl := s.messageTimeout() + 5*time.Minute
+	if ttl < 30*time.Minute {
+		ttl = 30 * time.Minute
+	}
+	return ttl
+}
+
 func staleHeartbeat(w *Worker, now time.Time, timeout time.Duration) bool {
 	if timeout <= 0 {
 		return false
@@ -351,7 +420,22 @@ func staleHeartbeat(w *Worker, now time.Time, timeout time.Duration) bool {
 }
 
 // Recover 在调度器启动时收拢上次进程遗留的活跃 worker，避免幽灵任务长期占用并发名额。
+// 同时把上次进程遗留在 processing 的历史消息落成 failed：调度器在单个 worker
+// 进程内执行消息，进程重启意味着这些处理已经中断，不会再有人来收尾。
 func (s *Scheduler) Recover(ctx context.Context) error {
+	messages, err := s.repo.ListMessages(ctx, 200)
+	if err != nil {
+		log.Printf("[scheduler] recover list messages: %v", err)
+	} else {
+		for _, m := range messages {
+			if m.Status != "processing" {
+				continue
+			}
+			if markErr := s.repo.MarkMessageFailedIfPending(ctx, m.PlatformMessageID, "调度器重启，消息处理已中断"); markErr != nil {
+				log.Printf("[scheduler] recover message %s: %v", m.PlatformMessageID, markErr)
+			}
+		}
+	}
 	workers, err := s.repo.ListWorkers(ctx)
 	if err != nil {
 		return err
@@ -407,7 +491,7 @@ func (s *Scheduler) HandleMessage(ctx context.Context, msg Inbound) error {
 		if link, err := s.repo.GetLink(ctx, msg.PlatformMessageID); err == nil && link != nil {
 			return nil // 幂等：同一条消息只处理一次
 		}
-		if claimed, err := s.repo.ClaimMessage(ctx, msg.PlatformMessageID, msg.BotID, s.now(), messageClaimTTL); err != nil {
+		if claimed, err := s.repo.ClaimMessage(ctx, msg.PlatformMessageID, msg.BotID, s.now(), s.claimTTL()); err != nil {
 			log.Printf("[scheduler] claim message %s: %v", msg.PlatformMessageID, err)
 		} else if !claimed {
 			log.Printf("[scheduler] message %s already claimed by another bot", msg.PlatformMessageID)
@@ -465,16 +549,20 @@ func (s *Scheduler) HandleMessage(ctx context.Context, msg Inbound) error {
 	decision, runErr := s.runChat(ctx, p, history, msg, referenced, activeWorker)
 	if runErr != nil {
 		log.Printf("[scheduler] chat worker failed project=%s chat=%s: %v", p.ID, msg.ChatID(), runErr)
-		_ = s.repo.MarkMessage(ctx, msg.PlatformMessageID, "failed", clamp(runErr.Error(), 1000), 0, "")
-		_ = s.notify(ctx, msg.BotID, msg.ChatID(), msg.PlatformMessageID, "抱歉，这次处理失败了，稍后再试或直接把问题贴到 Issue 里。", senderMentions(msg)...)
+		settleCtx, cancel := settleContext(ctx)
+		_ = s.repo.MarkMessage(settleCtx, msg.PlatformMessageID, "failed", clamp(runErr.Error(), 1000), 0, "")
+		_ = s.notify(settleCtx, msg.BotID, msg.ChatID(), msg.PlatformMessageID, "抱歉，这次处理失败了，稍后再试或直接把问题贴到 Issue 里。", senderMentions(msg)...)
+		cancel()
 		return runErr
 	}
 	outcome, err := s.applyChatDecision(ctx, p, msg, decision, referenced)
 	if err != nil {
 		log.Printf("[scheduler] apply chat decision failed project=%s chat=%s: %v", p.ID, msg.ChatID(), err)
-		_ = s.notify(ctx, msg.BotID, msg.ChatID(), msg.PlatformMessageID,
+		settleCtx, cancel := settleContext(ctx)
+		_ = s.notify(settleCtx, msg.BotID, msg.ChatID(), msg.PlatformMessageID,
 			"抱歉，这次没能完成操作："+shortErr(err)+"。稍后再试，或直接把问题贴到 Issue 里。", senderMentions(msg)...)
-		_ = s.repo.MarkMessage(ctx, msg.PlatformMessageID, "failed", clamp(err.Error(), 1000), outcome.Issue, outcome.IssueURL)
+		_ = s.repo.MarkMessage(settleCtx, msg.PlatformMessageID, "failed", clamp(err.Error(), 1000), outcome.Issue, outcome.IssueURL)
+		cancel()
 		return err
 	}
 	_ = s.repo.MarkMessage(ctx, msg.PlatformMessageID, outcome.Status, outcome.Reason, outcome.Issue, outcome.IssueURL)
@@ -539,9 +627,13 @@ func (s *Scheduler) runChat(ctx context.Context, p *Project, history []ChatMessa
 	if len(listing) > 0 {
 		prompt += "\n\n附件（已经下载到本机，可直接按路径读取）：\n" + strings.Join(listing, "\n")
 	}
+	env, err := s.resolveModelEnv(ctx, p)
+	if err != nil {
+		return nil, err
+	}
 	spec := codexrunner.Spec{
 		WorkDir:          chatWorkDir(p),
-		Env:              s.resolveModelEnv(ctx, p),
+		Env:              env,
 		Prompt:           prompt,
 		Images:           images,
 		CodexPath:        s.cfg.CodexPath,
@@ -1243,9 +1335,13 @@ func (s *Scheduler) execute(ctx context.Context, w *Worker, trigger string) erro
 	if err := s.setState(ctx, w, StateCoding, "Codex 开始修改代码", "scheduler"); err != nil {
 		return err
 	}
+	env, err := s.resolveModelEnv(ctx, p)
+	if err != nil {
+		return err
+	}
 	res, err := s.runWorkerTurn(ctx, w, codexrunner.Spec{
 		WorkDir:          dir,
-		Env:              s.resolveModelEnv(ctx, p),
+		Env:              env,
 		Prompt:           buildFixPrompt(p, issue, comments, trigger, ""),
 		CodexPath:        s.cfg.CodexPath,
 		Model:            w.Model,
@@ -1612,17 +1708,24 @@ func (s *Scheduler) repoState(ctx context.Context, p *Project) (*RepoState, erro
 	return nil, nil
 }
 
-// resolveModelEnv 读取项目绑定的供应商配置；失败时返回 nil，由 Codex 默认配置兜底。
-func (s *Scheduler) resolveModelEnv(ctx context.Context, p *Project) []string {
-	if s.modelEnv == nil || strings.TrimSpace(p.ProviderID) == "" {
-		return nil
+// resolveModelEnv 读取项目绑定的供应商配置。配置缺失时必须快速失败：带着空
+// 环境启动 Codex 会回落到内置 OpenAI 地址，在受限网络里会一直挂到超时。
+func (s *Scheduler) resolveModelEnv(ctx context.Context, p *Project) ([]string, error) {
+	if s.modelEnv == nil {
+		return nil, nil
 	}
-	env, err := s.modelEnv(ctx, p.ID, p.ProviderID)
+	providerID := strings.TrimSpace(p.ProviderID)
+	if providerID == "" {
+		return nil, errors.New("未配置模型供应商：请在配置台设置默认模型或为项目绑定模型供应商")
+	}
+	env, err := s.modelEnv(ctx, p.ID, providerID)
 	if err != nil {
-		log.Printf("[scheduler] model env for %s: %v", p.ID, err)
-		return nil
+		return nil, fmt.Errorf("读取模型供应商配置失败: %w", err)
 	}
-	return env
+	if !hasBaseURL(env) {
+		return nil, errors.New("模型供应商缺少 base_url，拒绝启动 Codex")
+	}
+	return env, nil
 }
 
 // shortErr 把内部错误压成一条适合发到群里的短句，避免刷屏和泄露细节。

@@ -15,7 +15,6 @@ const (
 	defaultAutoIssueLimit   = 3
 	defaultAnswerConfidence = 0.55
 	defaultTriageConfidence = 0.85
-	messageClaimTTL         = 30 * time.Minute
 )
 
 func normalizeChatPolicy(p ChatPolicy) ChatPolicy {
@@ -149,9 +148,13 @@ func (s *Scheduler) runTriage(ctx context.Context, p *Project, history []ChatMes
 	if timeout <= 0 || timeout > 5*time.Minute {
 		timeout = 5 * time.Minute
 	}
+	env, err := s.resolveModelEnv(ctx, p)
+	if err != nil {
+		return nil, err
+	}
 	spec := codexrunner.Spec{
 		WorkDir:          chatWorkDir(p),
-		Env:              s.resolveModelEnv(ctx, p),
+		Env:              env,
 		Prompt:           prompt,
 		Images:           images,
 		CodexPath:        s.cfg.CodexPath,
@@ -213,7 +216,9 @@ func (s *Scheduler) handleObserved(ctx context.Context, p *Project, msg Inbound,
 	decision, err := s.runTriage(ctx, p, history, msg)
 	if err != nil {
 		log.Printf("[scheduler] triage failed chat=%s msgId=%s: %v", msg.ChatID(), msg.PlatformMessageID, err)
-		_ = s.repo.MarkMessage(ctx, msg.PlatformMessageID, "failed", clamp("观察判断失败: "+err.Error(), 1000), 0, "")
+		settleCtx, cancel := settleContext(ctx)
+		_ = s.repo.MarkMessage(settleCtx, msg.PlatformMessageID, "failed", clamp("观察判断失败: "+err.Error(), 1000), 0, "")
+		cancel()
 		return nil
 	}
 	summary := fmt.Sprintf("action=%s confidence=%.2f reason=%s", decision.Action, decision.Confidence, clamp(decision.Reason, 300))
@@ -297,7 +302,9 @@ func (s *Scheduler) handleObserved(ctx context.Context, p *Project, msg Inbound,
 		msg.Auto = true
 		outcome, err := s.applyChatDecision(ctx, p, msg, chatDecision, decision.Issue)
 		if err != nil {
-			_ = s.repo.MarkMessage(ctx, msg.PlatformMessageID, "failed", clamp(err.Error(), 1000), outcome.Issue, outcome.IssueURL)
+			settleCtx, cancel := settleContext(ctx)
+			_ = s.repo.MarkMessage(settleCtx, msg.PlatformMessageID, "failed", clamp(err.Error(), 1000), outcome.Issue, outcome.IssueURL)
+			cancel()
 			return err
 		}
 		_ = s.repo.MarkMessage(ctx, msg.PlatformMessageID, outcome.Status, clamp(summary+"；"+outcome.Reason, 1000), outcome.Issue, outcome.IssueURL)

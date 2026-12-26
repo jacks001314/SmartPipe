@@ -53,12 +53,17 @@ func NewServer(cfg ServerConfig, s *Scheduler) *iris.Application {
 		ctx.StatusCode(http.StatusAccepted)
 		ctx.JSON(map[string]any{"ok": true})
 		go func() {
-			runCtx, cancel := context.WithTimeout(context.Background(), 20*time.Minute)
+			// 外层时限必须覆盖 runner 的 TurnTimeout，否则 runner 还没到自己的
+			// 超时上限，外层 context 就已经取消整条消息。
+			runCtx, cancel := context.WithTimeout(context.Background(), s.messageTimeout())
 			defer cancel()
 			if err := s.HandleMessage(runCtx, msg); err != nil {
 				log.Printf("[scheduler] message failed msgId=%s: %v", msg.PlatformMessageID, err)
 				// 兜底：回复/建单失败时把消息从 processing 落成 failed，界面上能看到原因。
-				if markErr := s.repo.MarkMessageFailedIfPending(runCtx, msg.PlatformMessageID, clamp(err.Error(), 1000)); markErr != nil {
+				// runCtx 可能已经过期，这里必须用全新的短超时上下文，不能复用它。
+				settleCtx, settleCancel := context.WithTimeout(context.Background(), settleTimeout)
+				defer settleCancel()
+				if markErr := s.repo.MarkMessageFailedIfPending(settleCtx, msg.PlatformMessageID, clamp(err.Error(), 1000)); markErr != nil {
 					log.Printf("[scheduler] mark message failed msgId=%s: %v", msg.PlatformMessageID, markErr)
 				}
 			}

@@ -25,16 +25,52 @@ import (
 
 type storeResolver struct{ st *store.Store }
 
-func toProject(p *store.Project, group *store.LanxinGroup) *scheduler.Project {
+type modelDefaults struct {
+	ProviderID string
+	Model      string
+	Effort     string
+}
+
+// modelDefaults 读取配置台的默认模型。项目没有显式绑定供应商时回退到这里，
+// 否则调度器会拿着空的模型环境启动 Codex，进而连到不可达的内置地址。
+func (r storeResolver) modelDefaults(ctx context.Context) modelDefaults {
+	var d modelDefaults
+	if r.st == nil {
+		return d
+	}
+	d.ProviderID, _ = r.st.GetSetting(ctx, "codex_default_provider")
+	d.Model, _ = r.st.GetSetting(ctx, "codex_default_model")
+	d.Effort, _ = r.st.GetSetting(ctx, "codex_default_effort")
+	return d
+}
+
+func toProject(p *store.Project, group *store.LanxinGroup, defaults modelDefaults) *scheduler.Project {
+	providerID := strings.TrimSpace(p.CodexModelProvider)
+	model := strings.TrimSpace(p.CodexModel)
+	effort := strings.TrimSpace(p.CodexReasoningEffort)
+	if providerID == "" {
+		providerID = strings.TrimSpace(defaults.ProviderID)
+		if model == "" {
+			model = strings.TrimSpace(defaults.Model)
+		}
+		if effort == "" {
+			effort = strings.TrimSpace(defaults.Effort)
+		}
+	} else if model == "" && providerID == strings.TrimSpace(defaults.ProviderID) {
+		model = strings.TrimSpace(defaults.Model)
+	}
+	if effort == "" {
+		effort = strings.TrimSpace(defaults.Effort)
+	}
 	out := &scheduler.Project{
 		ID: p.ID, Name: p.Name,
 		Repo:        firstNonEmpty(p.GitHubRepoURL, p.GitHubIssueRepo),
 		IssueRepo:   p.GitHubIssueRepo,
 		DefaultBase: firstNonEmpty(p.GitHubDefaultBranch, "main"),
 		LocalPath:   p.LocalRepoPath,
-		Model:       p.CodexModel,
-		Effort:      p.CodexReasoningEffort,
-		ProviderID:  p.CodexModelProvider,
+		Model:       model,
+		Effort:      effort,
+		ProviderID:  providerID,
 	}
 	if group != nil {
 		seconds := group.ReplyCooldownSeconds
@@ -59,7 +95,7 @@ func (r storeResolver) ByID(ctx context.Context, projectID string) (*scheduler.P
 	if err != nil {
 		return nil, err
 	}
-	return toProject(p, nil), nil
+	return toProject(p, nil, r.modelDefaults(ctx)), nil
 }
 
 func (r storeResolver) ByChat(ctx context.Context, chatID string) (*scheduler.Project, error) {
@@ -75,7 +111,7 @@ func (r storeResolver) ByChat(ctx context.Context, chatID string) (*scheduler.Pr
 		for _, g := range strings.Split(p.BluexGroupIDs, ",") {
 			if strings.TrimSpace(g) == chatID && chatID != "" {
 				group, _ := r.st.GetLanxinGroupPolicy(ctx, chatID)
-				return toProject(p, group), nil
+				return toProject(p, group, r.modelDefaults(ctx)), nil
 			}
 		}
 	}
