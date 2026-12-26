@@ -54,9 +54,21 @@ func hasReleaseStatus(status string) bool {
 	return strings.TrimSpace(status) != ""
 }
 
-// parseReleaseCommand 解析群内发版命令。recognized=true 表示这是 /release
-// 命令，即使参数不完整也不再交给聊天模型猜测。
+// parseReleaseCommand 解析群内发版命令。recognized=true 表示这是发版指令，
+// 即使参数不完整也不再交给聊天模型猜测。支持两种写法：
+//   - 显式命令：/release <版本>
+//   - 自然语言：@机器人 发布0.5.54、@机器人 发版 0.5.54、发布版本 0.5.54
+//
+// 自然语言只匹配“发布/发版/发版本/发布版本 + 版本号”的完整短句，并拒绝
+// “发布0.5.54 的时候报错了”“发布失败了”这类描述问题的句子，避免误触。
 func parseReleaseCommand(text string) (version string, recognized bool) {
+	if raw, ok := parseNaturalReleaseCommand(text); ok {
+		return raw, true
+	}
+	return parseSlashReleaseCommand(text)
+}
+
+func stripLeadingMentions(text string) string {
 	t := strings.TrimSpace(text)
 	for strings.HasPrefix(t, "@") {
 		fields := strings.Fields(t)
@@ -65,7 +77,11 @@ func parseReleaseCommand(text string) (version string, recognized bool) {
 		}
 		t = strings.TrimSpace(strings.TrimPrefix(t, fields[0]))
 	}
-	fields := strings.Fields(t)
+	return t
+}
+
+func parseSlashReleaseCommand(text string) (version string, recognized bool) {
+	fields := strings.Fields(stripLeadingMentions(text))
 	if len(fields) == 0 {
 		return "", false
 	}
@@ -79,6 +95,104 @@ func parseReleaseCommand(text string) (version string, recognized bool) {
 	return fields[1], true
 }
 
+// naturalReleasePrefixes 是明确在要求发版的前缀，按长度从长到短匹配。
+var naturalReleasePrefixes = []string{"发布版本", "发一个版本", "发个版本", "发一个", "发个", "发版本", "发版", "发布"}
+
+// naturalReleaseFillers 是“发版/发布”和版本号之间常见的口语填充词。
+var naturalReleaseFillers = []string{"一下", "一版"}
+
+// naturalReleaseSuffixes 是发版请求末尾的礼貌用语/语气词，去掉后如果只剩版本号
+// 才认为是一条发版指令。
+var naturalReleaseSuffixes = []string{"吧", "呀", "啊", "吗", "谢谢", "拜托", "一次", "一下", "啦", "哈"}
+
+func parseNaturalReleaseCommand(text string) (rawVersion string, recognized bool) {
+	t := stripLeadingMentions(text)
+	if t == "" {
+		return "", false
+	}
+	// 只处理以发版措辞开头的短句，避免把长段讨论误当命令。
+	prefix := ""
+	for _, candidate := range naturalReleasePrefixes {
+		if strings.HasPrefix(t, candidate) {
+			prefix = candidate
+			break
+		}
+	}
+	if prefix == "" {
+		return "", false
+	}
+	rest := strings.TrimSpace(strings.TrimPrefix(t, prefix))
+	if rest == "" {
+		return "", false
+	}
+	// 允许“发布一下 0.5.54”“发布一版 0.5.54”这类口语填充。
+	for _, filler := range naturalReleaseFillers {
+		if strings.HasPrefix(rest, filler) {
+			rest = strings.TrimSpace(strings.TrimPrefix(rest, filler))
+			break
+		}
+	}
+	if rest == "" {
+		return "", false
+	}
+	// 前缀后应紧跟版本号；如果后面是“流程说明”等，不是发版指令。
+	fields := strings.Fields(rest)
+	if len(fields) == 0 {
+		return "", false
+	}
+	candidate := fields[0]
+	// 去掉常见尾部语气词，以便“发布0.5.54吧”也能识别。
+	version := candidate
+	for {
+		trimmed := false
+		for _, suffix := range naturalReleaseSuffixes {
+			if strings.HasSuffix(version, suffix) && len(version) > len(suffix) {
+				version = strings.TrimSuffix(version, suffix)
+				trimmed = true
+			}
+		}
+		if !trimmed {
+			break
+		}
+	}
+	// 版本号后若还跟着描述问题的词（如 “0.5.54的时候报错”），不是命令。
+	tail := strings.TrimSpace(strings.Join(fields[1:], " "))
+	tail = strings.TrimSpace(strings.TrimSuffix(strings.TrimSuffix(tail, "版本"), "版"))
+	for _, suffix := range naturalReleaseSuffixes {
+		tail = strings.TrimSpace(strings.TrimSuffix(tail, suffix))
+	}
+	if tail != "" {
+		return "", false
+	}
+	// 版本号必须是合法版本格式；否则放弃交给模型判断。
+	if !looksLikeVersion(version) {
+		return "", false
+	}
+	if _, err := releasev2.NormalizeVersion(version); err != nil {
+		return "", false
+	}
+	return version, true
+}
+
+// looksLikeVersion 要求版本号至少包含一个数字，且只由版本常用字符组成，
+// 避免把“发布一下”“发布新版本”误判成版本。
+func looksLikeVersion(v string) bool {
+	if v == "" {
+		return false
+	}
+	hasDigit := false
+	for _, r := range v {
+		switch {
+		case r >= '0' && r <= '9':
+			hasDigit = true
+		case (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || r == '.' || r == '-' || r == '_':
+		default:
+			return false
+		}
+	}
+	return hasDigit
+}
+
 // answerReleaseCommand 处理 /release <版本>：在已绑定项目的群内，任何成员
 // 都可以触发发版；创建 publish 模式运行后登记进度观察。返回 handled=true
 // 表示已经截获命令，调用方不再进入 chat worker。
@@ -87,8 +201,13 @@ func (s *Scheduler) answerReleaseCommand(ctx context.Context, p *Project, msg In
 	if !recognized {
 		return false, nil
 	}
-	usage := "用法：`/release <版本号>`，例如 `/release 0.5.19`。版本号可带 v 前缀；必须在已绑定项目的群聊中发送。"
+	_, slashCommand := parseSlashReleaseCommand(msg.Text)
+	usage := "用法：`/release <版本号>`，例如 `/release 0.5.19`；也可以直接 @我 发布0.5.19。版本号可带 v 前缀；必须在已绑定项目的群聊中发送。"
 	if strings.TrimSpace(msg.ChatType) != "group" || strings.TrimSpace(msg.ChatID()) == "" {
+		// 自然语言只在群聊里当作发版指令；私聊里的「发布0.5.54」可能只是提问或讨论。
+		if !slashCommand {
+			return false, nil
+		}
 		return true, s.replyRelease(ctx, p, msg, "release_failed", "发版命令只支持在已绑定项目的群聊中使用。", false)
 	}
 	if strings.TrimSpace(rawVersion) == "" {

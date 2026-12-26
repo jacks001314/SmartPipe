@@ -103,13 +103,64 @@ func TestParseReleaseCommand(t *testing.T) {
 		{"/release", "", true},
 		{"/release 0.5.19 extra", "", true},
 		{"/release@bot 0.5.19", "0.5.19", true},
-		{"发一个 0.5.19 版本", "", false},
+		{"发一个 0.5.19 版本", "0.5.19", true},
+		{"@XTianTian 发布0.5.54", "0.5.54", true},
+		{"@XTianTian 发布 0.5.54", "0.5.54", true},
+		{"@XTianTian 发版 v0.5.54", "v0.5.54", true},
+		{"发布一下 0.5.54", "0.5.54", true},
+		{"发布0.5.54吧", "0.5.54", true},
+		{"发布版本 0.5.54", "0.5.54", true},
+		{"发个版本 1.2.3", "1.2.3", true},
+		{"发布0.5.54的时候报错了", "", false},
+		{"发布0.5.54失败了", "", false},
+		{"发布一下新版本", "", false},
+		{"发版流程是什么", "", false},
+		{"发布功能有问题", "", false},
+		{"能不能发版", "", false},
+		{"帮我看下发版流程", "", false},
+		{"发布说明要写什么", "", false},
 	}
 	for _, tc := range cases {
 		version, recognized := parseReleaseCommand(tc.text)
 		if recognized != tc.recognized || version != tc.version {
 			t.Fatalf("parseReleaseCommand(%q) = (%q, %v), want (%q, %v)", tc.text, version, recognized, tc.version, tc.recognized)
 		}
+	}
+}
+
+func TestNaturalLanguageReleaseCreatesPublishRun(t *testing.T) {
+	svc := &fakeReleaseService{createRun: &ReleaseRun{
+		ID: "rrun_natural", ProjectID: "prj-1", Repo: "acme/core", Status: "queued", Version: "0.5.54", Tag: "v0.5.54",
+	}}
+	h, s := newReleaseHarness(t, svc)
+	if err := s.HandleMessage(context.Background(), msg("release-natural", "@XTianTian 发布0.5.54")); err != nil {
+		t.Fatalf("handle: %v", err)
+	}
+	if len(svc.createCalls) != 1 || svc.createCalls[0].Version != "0.5.54" {
+		t.Fatalf("natural language release should create run, calls=%+v", svc.createCalls)
+	}
+	if h.runner.count("chat") != 0 {
+		t.Fatal("natural language release must not call chat worker")
+	}
+	if got := h.notifier.all(); len(got) != 1 || !strings.Contains(got[0], "rrun_natural") {
+		t.Fatalf("reply = %#v", got)
+	}
+}
+
+func TestNaturalLanguageReleaseQuestionFallsThroughToChat(t *testing.T) {
+	svc := &fakeReleaseService{}
+	h, s := newReleaseHarness(t, svc)
+	h.runner.chatReply = `{"action":"answer","reply":"发版流程是先升级版本号，再由构建机产出制品。"}`
+	for _, text := range []string{"@XTianTian 发布0.5.54的时候报错了", "@XTianTian 发版流程是什么", "@XTianTian 发布功能有问题"} {
+		if err := s.HandleMessage(context.Background(), msg("release-question-"+text, text)); err != nil {
+			t.Fatalf("handle %q: %v", text, err)
+		}
+	}
+	if len(svc.createCalls) != 0 {
+		t.Fatalf("questions must not trigger release, calls=%+v", svc.createCalls)
+	}
+	if h.runner.count("chat") != 3 {
+		t.Fatalf("questions should fall through to chat, got %d", h.runner.count("chat"))
 	}
 }
 
