@@ -63,6 +63,43 @@ func (f *fakeReleaseService) GetRun(ctx context.Context, runID string) (*Release
 	return nil, &ReleaseAPIError{Status: http.StatusNotFound, Message: "not found"}
 }
 
+type failingNotifier struct {
+	mu    sync.Mutex
+	calls int
+	err   error
+}
+
+func (f *failingNotifier) SendGroup(ctx context.Context, botID, chatID, replyTo, text string, mentions []Mention) error {
+	return f.SendChat(ctx, botID, "group", chatID, replyTo, text, mentions)
+}
+
+func (f *failingNotifier) SendChat(ctx context.Context, botID, chatType, targetID, replyTo, text string, mentions []Mention) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls++
+	return f.err
+}
+
+func (f *failingNotifier) count() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.calls
+}
+
+func newReleaseHarnessWithNotifier(t *testing.T, svc ReleaseService, notifier Notifier) (*harness, *Scheduler) {
+	t.Helper()
+	h := newHarness(t, Config{})
+	s, err := New(Config{}, Deps{
+		Repo: h.repo, Runner: h.runner, Tracker: h.tracker, Notifier: notifier,
+		Resolver: multiGroupResolver{project: h.project}, Workspace: h.ws, Committer: h.committer, VCS: h.vcs,
+		Releases: svc,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return h, s
+}
+
 type multiGroupResolver struct{ project *Project }
 
 func (r multiGroupResolver) ByChat(ctx context.Context, chatID string) (*Project, error) {
@@ -802,5 +839,112 @@ func TestReleaseWatchSplitsHighlightsWithoutRepeatedMention(t *testing.T) {
 		if len(mentions[i]) != 0 {
 			t.Fatalf("continuation message %d should not repeat mention: %#v", i, mentions[i])
 		}
+	}
+}
+
+func TestReleaseWatchRetiresTerminalRunWhenBotRuntimeMissing(t *testing.T) {
+	svc := &fakeReleaseService{getRuns: map[string]*ReleaseRun{
+		"rrun_stale": {ID: "rrun_stale", Status: "published", Version: "0.5.54", Tag: "v0.5.54"},
+	}}
+	notifier := &failingNotifier{err: &BotRuntimeNotFoundError{
+		StatusCode: http.StatusInternalServerError,
+		Body:       `{"error":"bot: runtime not found"}`,
+	}}
+	h, s := newReleaseHarnessWithNotifier(t, svc, notifier)
+	_ = h.repo.CreateReleaseWatch(context.Background(), &ReleaseWatch{
+		RunID: "rrun_stale", ProjectID: "prj-1", ProjectName: "Syntropy",
+		BotID: "2285568-YwhlAsv8zEDVHGKAmyXiODwMqIjzakm", ChatID: "group-1",
+		ChatType: "group", SenderID: "u1", SenderName: "张三", Version: "0.5.54", Tag: "v0.5.54",
+		LastNotifiedStatus: "staged",
+	})
+	if err := s.WatchReleases(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	watches, _ := h.repo.ListReleaseWatches(context.Background(), 10)
+	if len(watches) != 0 {
+		t.Fatalf("terminal watch with unknown bot must be retired: %+v", watches)
+	}
+	w, _ := h.repo.GetReleaseWatch(context.Background(), "rrun_stale", "group-1", "group", "2285568-YwhlAsv8zEDVHGKAmyXiODwMqIjzakm")
+	if w == nil || w.LastNotifiedStatus != "missing" {
+		t.Fatalf("watch status = %+v, want missing", w)
+	}
+	// 下一轮不应再尝试发送。
+	if err := s.WatchReleases(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := notifier.count(); got != 1 {
+		t.Fatalf("notifier calls = %d, want 1", got)
+	}
+}
+
+func TestReleaseWatchKeepsRetryingActiveRunWhenBotRuntimeMissing(t *testing.T) {
+	svc := &fakeReleaseService{getRuns: map[string]*ReleaseRun{
+		"rrun_building": {ID: "rrun_building", Status: "building", Version: "0.5.54"},
+	}}
+	notifier := &failingNotifier{err: &BotRuntimeNotFoundError{StatusCode: http.StatusInternalServerError, Body: "bot: runtime not found"}}
+	h, s := newReleaseHarnessWithNotifier(t, svc, notifier)
+	_ = h.repo.CreateReleaseWatch(context.Background(), &ReleaseWatch{
+		RunID: "rrun_building", ProjectID: "prj-1", BotID: "bot-1", ChatID: "group-1",
+		ChatType: "group", LastNotifiedStatus: "queued",
+	})
+	for i := 0; i < 2; i++ {
+		if err := s.WatchReleases(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	watches, _ := h.repo.ListReleaseWatches(context.Background(), 10)
+	if len(watches) != 1 {
+		t.Fatalf("active watch must stay for retry: %+v", watches)
+	}
+	if got := notifier.count(); got != 2 {
+		t.Fatalf("notifier calls = %d, want 2", got)
+	}
+}
+
+func TestReleaseWatchRetriesTerminalRunOnTransientBotError(t *testing.T) {
+	svc := &fakeReleaseService{getRuns: map[string]*ReleaseRun{
+		"rrun_term": {ID: "rrun_term", Status: "published", Version: "0.5.54"},
+	}}
+	notifier := &failingNotifier{err: fmt.Errorf("scheduler: bot reply 502: bad gateway")}
+	h, s := newReleaseHarnessWithNotifier(t, svc, notifier)
+	_ = h.repo.CreateReleaseWatch(context.Background(), &ReleaseWatch{
+		RunID: "rrun_term", ProjectID: "prj-1", BotID: "bot-1", ChatID: "group-1",
+		ChatType: "group", LastNotifiedStatus: "staged",
+	})
+	if err := s.WatchReleases(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	watches, _ := h.repo.ListReleaseWatches(context.Background(), 10)
+	if len(watches) != 1 {
+		t.Fatalf("transient error must keep watch for retry: %+v", watches)
+	}
+}
+
+func TestHTTPNotifierClassifiesBotRuntimeNotFound(t *testing.T) {
+	cases := []struct {
+		name      string
+		status    int
+		body      string
+		wantTyped bool
+	}{
+		{"runtime missing", http.StatusInternalServerError, `{"error":"bot: runtime not found"}`, true},
+		{"other 500", http.StatusInternalServerError, `{"error":"lanxin upstream failed"}`, false},
+		{"auth error", http.StatusUnauthorized, "unauthorized", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(tc.status)
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer srv.Close()
+			err := NewHTTPNotifier(srv.URL, "tok").SendGroup(context.Background(), "bot-x", "group-1", "", "hi", nil)
+			if err == nil {
+				t.Fatal("expected error")
+			}
+			if got := isBotRuntimeNotFound(err); got != tc.wantTyped {
+				t.Fatalf("isBotRuntimeNotFound(%v) = %v, want %v", err, got, tc.wantTyped)
+			}
+		})
 	}
 }

@@ -361,6 +361,16 @@ func (s *Scheduler) checkReleaseWatch(ctx context.Context, w *ReleaseWatch) erro
 			msgMentions = nil
 		}
 		if err := s.sendChat(callCtx, w.BotID, firstNonEmpty(w.ChatType, "group"), w.ChatID, "", part, msgMentions...); err != nil {
+			// 运行已经结束且目标机器人运行时不存在时，重试不会自愈。
+			// 把观察记录标记为 missing 停止轮询，避免每轮都刷同一条错误。
+			if releaseStatusTerminal(run.Status) && isBotRuntimeNotFound(err) {
+				if markErr := s.repo.MarkReleaseWatchNotified(callCtx, w.RunID, w.ChatID, w.ChatType, w.BotID, "missing", s.now()); markErr != nil {
+					return markErr
+				}
+				log.Printf("[scheduler] release watch run=%s chat=%s bot=%s: bot runtime not found, stop retrying: %v",
+					w.RunID, w.ChatID, w.BotID, err)
+				return nil
+			}
 			return err
 		}
 	}
