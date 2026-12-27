@@ -312,7 +312,7 @@ func TestRedactRemovesTokens(t *testing.T) {
 
 func TestPromptRequiresNoApproval(t *testing.T) {
 	p := BuildPrompt(testBundle(), "http://x/mcp", "smartpipe_release")
-	for _, want := range []string{"不需要审批", "darwin-arm64", "mac-01"} {
+	for _, want := range []string{"不需要审批", "darwin-arm64", "mac-01", "主要功能点变化", "保留原有的「## 更新日志」段"} {
 		if !strings.Contains(p, want) {
 			t.Fatalf("prompt missing %q", want)
 		}

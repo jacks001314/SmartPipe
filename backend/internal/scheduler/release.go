@@ -20,13 +20,16 @@ type ReleaseService interface {
 
 // ReleaseRun 是调度器需要的最小发版运行视图。
 type ReleaseRun struct {
-	ID           string `json:"id"`
-	PlanID       string `json:"plan_id,omitempty"`
-	ProjectID    string `json:"project_id"`
-	Repo         string `json:"repo,omitempty"`
-	Status       string `json:"status"`
-	Version      string `json:"version"`
-	Tag          string `json:"tag"`
+	ID        string `json:"id"`
+	PlanID    string `json:"plan_id,omitempty"`
+	ProjectID string `json:"project_id"`
+	Repo      string `json:"repo,omitempty"`
+	Status    string `json:"status"`
+	Version   string `json:"version"`
+	Tag       string `json:"tag"`
+	// NotesMD 是这次发版的发布说明；包含发布 Agent 写入的“主要功能点变化”
+	// 或服务端自动生成的更新日志，群通知会从中提炼要点。
+	NotesMD      string `json:"notes_md,omitempty"`
 	ErrorCode    string `json:"error_code,omitempty"`
 	ErrorMessage string `json:"error_message,omitempty"`
 }
@@ -341,20 +344,37 @@ func (s *Scheduler) checkReleaseWatch(ctx context.Context, w *ReleaseWatch) erro
 	if !releaseStatusNotify(run.Status) {
 		return s.repo.MarkReleaseWatchNotified(callCtx, w.RunID, w.ChatID, w.ChatType, w.BotID, strings.ToLower(strings.TrimSpace(run.Status)), s.now())
 	}
-	text := releaseProgressText(w, run)
+	parts := releaseProgressParts(w, run)
 	var mentions []Mention
 	if releaseStatusNeedsAttention(run.Status) || releaseStatusTerminal(run.Status) {
 		if strings.EqualFold(firstNonEmpty(w.ChatType, "group"), "group") && strings.TrimSpace(w.SenderID) != "" {
 			mentions = []Mention{{ID: w.SenderID, Name: w.SenderName}}
 		}
 	}
-	if err := s.sendChat(callCtx, w.BotID, firstNonEmpty(w.ChatType, "group"), w.ChatID, "", text, mentions...); err != nil {
-		return err
+	for i, part := range parts {
+		if strings.TrimSpace(part) == "" {
+			continue
+		}
+		msgMentions := mentions
+		if i > 0 {
+			// 拆分出来的补充消息不再重复 @，避免群里被多次提醒。
+			msgMentions = nil
+		}
+		if err := s.sendChat(callCtx, w.BotID, firstNonEmpty(w.ChatType, "group"), w.ChatID, "", part, msgMentions...); err != nil {
+			return err
+		}
 	}
 	return s.repo.MarkReleaseWatchNotified(callCtx, w.RunID, w.ChatID, w.ChatType, w.BotID, strings.ToLower(strings.TrimSpace(run.Status)), s.now())
 }
 
 func releaseProgressText(w *ReleaseWatch, run *ReleaseRun) string {
+	return strings.Join(releaseProgressParts(w, run), "\n")
+}
+
+// releaseProgressParts 生成一次状态更新的群消息。普通阶段只有一条；发布成功后
+// 追加这次版本的主要功能点变化，单条消息装不下时拆成后续消息，保证前面
+// 状态和运行 ID 不会被截断。
+func releaseProgressParts(w *ReleaseWatch, run *ReleaseRun) []string {
 	project := firstNonEmpty(w.ProjectName, w.ProjectID)
 	version := firstNonEmpty(run.Version, w.Version)
 	tag := firstNonEmpty(run.Tag, w.Tag)
@@ -367,7 +387,236 @@ func releaseProgressText(w *ReleaseWatch, run *ReleaseRun) string {
 	if msg := strings.TrimSpace(run.ErrorMessage); msg != "" {
 		fmt.Fprintf(&b, "\n原因：%s", clamp(msg, 300))
 	}
-	return b.String()
+	head := b.String()
+	if !releaseStatusSuccess(run.Status) {
+		return []string{head}
+	}
+	highlights := releaseHighlights(run.NotesMD)
+	if len(highlights) == 0 {
+		return []string{head}
+	}
+	budget := groupMessageLimit - len([]rune(head)) - len([]rune(releaseHighlightHeading)) - 2
+	shown := make([]string, 0, len(highlights))
+	used := 0
+	rest := []string{}
+	for i, item := range highlights {
+		line := "- " + item
+		if used+len([]rune(line))+1 > budget {
+			rest = highlights[i:]
+			break
+		}
+		shown = append(shown, line)
+		used += len([]rune(line)) + 1
+	}
+	if len(shown) == 0 {
+		rest = highlights
+		shown = nil
+	}
+	parts := []string{head}
+	if len(shown) > 0 {
+		parts[0] = head + "\n" + releaseHighlightHeading + "\n" + strings.Join(shown, "\n")
+	}
+	if len(rest) > 0 {
+		var more strings.Builder
+		more.WriteString(releaseHighlightMorePrefix)
+		for _, item := range rest {
+			more.WriteString("\n- ")
+			more.WriteString(item)
+		}
+		// 极端情况下要点仍然超长，按群消息上限继续拆，避免被 sendChat 截断。
+		for _, chunk := range splitMessageRunes(more.String(), groupMessageLimit) {
+			parts = append(parts, chunk)
+		}
+	}
+	return parts
+}
+
+// splitMessageRunes 按 rune 数把长文本切成不超过 limit 的若干段。
+func splitMessageRunes(text string, limit int) []string {
+	r := []rune(strings.TrimSpace(text))
+	if limit <= 0 || len(r) <= limit {
+		return []string{string(r)}
+	}
+	var out []string
+	for len(r) > 0 {
+		n := limit
+		if n > len(r) {
+			n = len(r)
+		} else if idx := strings.LastIndex(string(r[:n]), "\n"); idx > 0 {
+			n = len([]rune(string(r[:n])[:idx]))
+		}
+		if n <= 0 {
+			n = limit
+		}
+		out = append(out, strings.TrimSpace(string(r[:n])))
+		r = r[n:]
+	}
+	return out
+}
+
+// releaseStatusSuccess 表示发版已经成功收口（发布完成或仅构建完成）。
+func releaseStatusSuccess(status string) bool {
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	case string(releasev2.RunPublished), string(releasev2.RunBuilt):
+		return true
+	default:
+		return false
+	}
+}
+
+const (
+	releaseHighlightHeading    = "主要功能点变化："
+	releaseHighlightMorePrefix = "主要功能点变化（续）："
+	releaseHighlightMaxItems   = 5
+	releaseHighlightMaxRunes   = 72
+)
+
+// releaseHighlights 从发布说明里提取“主要功能点变化”。优先取发布 Agent 写入的
+// “主要功能点变化 / 更新亮点 / 主要变化”章节；没有时回退到自动更新日志里的
+// “新功能”分组，保证用户至少能看到这一版最重要的新能力。
+func releaseHighlights(notes string) []string {
+	notes = strings.TrimSpace(notes)
+	if notes == "" {
+		return nil
+	}
+	preferred := extractMarkdownBullets(notes, func(title string) bool {
+		lower := strings.ToLower(strings.TrimSpace(title))
+		for _, key := range []string{"主要功能", "功能点", "更新亮点", "主要变化", "主要更新", "版本亮点", "亮点", "highlights", "what's new"} {
+			if strings.Contains(lower, key) {
+				return true
+			}
+		}
+		return false
+	})
+	if len(preferred) > 0 {
+		return preferred
+	}
+	return extractMarkdownBullets(notes, func(title string) bool {
+		lower := strings.ToLower(strings.TrimSpace(title))
+		return strings.Contains(lower, "新功能") || strings.Contains(lower, "新增")
+	})
+}
+
+type markdownSection struct {
+	title string
+	lines []string
+}
+
+// extractMarkdownBullets 按二级/三级标题切分 Markdown，返回匹配标题下的列表项。
+// 忽略代码块内容；超过上限的条目会被截断，避免挤占群消息长度。
+func extractMarkdownBullets(markdown string, match func(title string) bool) []string {
+	var sections []markdownSection
+	var current *markdownSection
+	inFence := false
+	for _, raw := range strings.Split(strings.ReplaceAll(markdown, "\r\n", "\n"), "\n") {
+		line := strings.TrimSpace(raw)
+		if strings.HasPrefix(line, "```") {
+			inFence = !inFence
+			continue
+		}
+		if inFence {
+			continue
+		}
+		if isMarkdownHeading(line) {
+			title := strings.TrimSpace(strings.TrimLeft(line, "#"))
+			sections = append(sections, markdownSection{title: title})
+			current = &sections[len(sections)-1]
+			continue
+		}
+		if current != nil {
+			current.lines = append(current.lines, line)
+		}
+	}
+	var out []string
+	seen := map[string]bool{}
+	for _, sec := range sections {
+		if !match(sec.title) {
+			continue
+		}
+		for _, line := range sec.lines {
+			item := cleanMarkdownBullet(line)
+			if item == "" {
+				continue
+			}
+			key := strings.ToLower(item)
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+			out = append(out, item)
+			if len(out) >= releaseHighlightMaxItems {
+				return out
+			}
+		}
+	}
+	return out
+}
+
+// isMarkdownHeading 只把「# 标题」「## 标题」这类行当标题，避免把正文里的
+// “#3400” 或 “#hashtag” 误判成章节。
+func isMarkdownHeading(line string) bool {
+	if !strings.HasPrefix(line, "#") {
+		return false
+	}
+	rest := strings.TrimLeft(line, "#")
+	if rest == "" {
+		return true
+	}
+	return strings.HasPrefix(rest, " ") || strings.HasPrefix(rest, "\t")
+}
+
+func cleanMarkdownBullet(line string) string {
+	line = strings.TrimSpace(line)
+	if line == "" {
+		return ""
+	}
+	switch {
+	case strings.HasPrefix(line, "- "), strings.HasPrefix(line, "* "), strings.HasPrefix(line, "+ "):
+		line = strings.TrimSpace(line[2:])
+	default:
+		if numbered, ok := trimOrderedListMarker(line); ok {
+			line = numbered
+		} else {
+			return ""
+		}
+	}
+	line = strings.ReplaceAll(line, "**", "")
+	line = strings.ReplaceAll(line, "__", "")
+	line = strings.ReplaceAll(line, "`", "")
+	// 去掉提交/PR 引用，群里不需要看编号。
+	if idx := strings.LastIndex(line, " (#"); idx > 0 && strings.HasSuffix(line, ")") {
+		line = strings.TrimSpace(line[:idx])
+	}
+	line = strings.Join(strings.Fields(line), " ")
+	if line == "" {
+		return ""
+	}
+	r := []rune(line)
+	if len(r) > releaseHighlightMaxRunes {
+		line = string(r[:releaseHighlightMaxRunes-1]) + "…"
+	}
+	return line
+}
+
+// trimOrderedListMarker 支持 “1. xxx”“2) xxx” 这类编号列表，Agent 偶尔会
+// 用编号而不是短横线。
+func trimOrderedListMarker(line string) (string, bool) {
+	r := []rune(line)
+	i := 0
+	for i < len(r) && r[i] >= '0' && r[i] <= '9' {
+		i++
+	}
+	if i == 0 || i+1 >= len(r) {
+		return "", false
+	}
+	if r[i] != '.' && r[i] != ')' && r[i] != '、' {
+		return "", false
+	}
+	rest := strings.TrimSpace(string(r[i+1:]))
+	if rest == "" {
+		return "", false
+	}
+	return rest, true
 }
 
 func releaseStatusLabel(status string) string {

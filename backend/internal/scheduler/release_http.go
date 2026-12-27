@@ -128,6 +128,7 @@ func (c *HTTPReleaseClient) CreateRun(ctx context.Context, projectID, version, i
 		Status       string `json:"status"`
 		Version      string `json:"version"`
 		Tag          string `json:"tag"`
+		NotesMD      string `json:"notes_md"`
 		ErrorCode    string `json:"error_code"`
 		ErrorMessage string `json:"error_message"`
 	}
@@ -146,7 +147,7 @@ func (c *HTTPReleaseClient) CreateRun(ctx context.Context, projectID, version, i
 	}
 	return &ReleaseRun{
 		ID: out.ID, PlanID: out.PlanID, ProjectID: out.ProjectID, Repo: out.Repo,
-		Status: out.Status, Version: out.Version, Tag: out.Tag,
+		Status: out.Status, Version: out.Version, Tag: out.Tag, NotesMD: out.NotesMD,
 		ErrorCode: out.ErrorCode, ErrorMessage: out.ErrorMessage,
 	}, nil
 }

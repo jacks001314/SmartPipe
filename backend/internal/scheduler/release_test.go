@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -586,5 +588,219 @@ func TestReleaseStatusHelpers(t *testing.T) {
 	}
 	if releaseWatchActive("cancelled") || !releaseWatchActive("queued") {
 		t.Fatal("watch activity mismatch")
+	}
+}
+
+func TestReleaseHighlightsPrefersAgentSection(t *testing.T) {
+	notes := `## 主要功能点变化
+
+- 项目文件支持带校验的草稿编辑，避免覆盖他人修改
+- 节点支持离线归档与更短的 SmartPool 安装流程
+- SSH 文件列表支持排序与重命名，重名时有冲突保护
+
+## 更新日志
+
+### 新功能
+
+- files：edit project text with guarded drafts (#3400)
+- node：separate offline archive (#3349)
+`
+	got := releaseHighlights(notes)
+	if len(got) != 3 {
+		t.Fatalf("highlights = %#v", got)
+	}
+	if !strings.Contains(got[0], "草稿编辑") || strings.Contains(got[0], "(") {
+		t.Fatalf("unexpected first highlight: %q", got[0])
+	}
+}
+
+func TestReleaseHighlightsAcceptsOrderedAndSubHeadingBullets(t *testing.T) {
+	notes := "## 主要更新\n\n1. 支持离线导出报告\n2) 修复会话切换后列表错位\n"
+	got := releaseHighlights(notes)
+	if len(got) != 2 || got[0] != "支持离线导出报告" || got[1] != "修复会话切换后列表错位" {
+		t.Fatalf("ordered bullets = %#v", got)
+	}
+	// 正文里的 #3400 不能被当成标题截断“主要更新”小节。
+	notes2 := "## 主要更新\n\n- 支持草稿编辑 (#3400)\n- 支持重命名 (#3319)\n\n## 修复\n\n- 修复 A\n"
+	got2 := releaseHighlights(notes2)
+	if len(got2) != 2 || got2[0] != "支持草稿编辑" || got2[1] != "支持重命名" {
+		t.Fatalf("hash inside bullet broke section: %#v", got2)
+	}
+}
+
+func TestReleaseHighlightsFallsBackToChangelogNewFeatures(t *testing.T) {
+	notes := `## 更新日志
+
+共 406 个提交；以下按类型列出面向用户的改动。
+
+### 新功能
+
+- files：edit project text with guarded drafts and version-checked writes (#3400)
+- node：separate offline archive and short SmartPool install flow (#3349)
+
+### 修复
+
+- approvals：keep pending MCP explanations (#3641)
+`
+	got := releaseHighlights(notes)
+	if len(got) != 2 {
+		t.Fatalf("fallback highlights = %#v", got)
+	}
+	if got[0] != "files：edit project text with guarded drafts and version-checked writes" {
+		t.Fatalf("PR reference should be stripped, got %q", got[0])
+	}
+	if strings.Contains(got[0], "#3400") || strings.Contains(got[0], "…") {
+		t.Fatalf("issue reference should be stripped without truncating, got %q", got[0])
+	}
+	if strings.Contains(got[1], "#3349") || strings.Contains(got[1], "…") {
+		t.Fatalf("issue reference should be stripped without truncating, got %q", got[1])
+	}
+}
+
+func TestReleaseProgressTextAppendsHighlightsOnSuccessOnly(t *testing.T) {
+	w := &ReleaseWatch{ProjectID: "prj-1", ProjectName: "core", Version: "0.5.54", Tag: "v0.5.54"}
+	notes := "## 主要功能点变化\n\n- 支持更短的节点安装流程\n- 新增交互式离线图例\n\n## 更新日志\n\n### 新功能\n\n- node：flow (#3349)\n"
+	published := releaseProgressText(w, &ReleaseRun{ID: "rrun_x", Status: "published", Version: "0.5.54", Tag: "v0.5.54", NotesMD: notes})
+	if !strings.Contains(published, "发布完成") || !strings.Contains(published, "主要功能点变化") || !strings.Contains(published, "支持更短的节点安装流程") {
+		t.Fatalf("published notice missing highlights: %q", published)
+	}
+	building := releaseProgressText(w, &ReleaseRun{ID: "rrun_x", Status: "building", Version: "0.5.54", Tag: "v0.5.54", NotesMD: notes})
+	if strings.Contains(building, "主要功能点变化") {
+		t.Fatalf("in-progress notice should not repeat highlights: %q", building)
+	}
+	failed := releaseProgressText(w, &ReleaseRun{ID: "rrun_x", Status: "failed", Version: "0.5.54", Tag: "v0.5.54", NotesMD: notes, ErrorMessage: "构建机磁盘已满"})
+	if strings.Contains(failed, "主要功能点变化") || !strings.Contains(failed, "构建机磁盘已满") {
+		t.Fatalf("failed notice = %q", failed)
+	}
+}
+
+func TestReleaseProgressTextStaysWithinGroupLimit(t *testing.T) {
+	w := &ReleaseWatch{ProjectID: "prj-1", ProjectName: "core", Version: "0.5.54", Tag: "v0.5.54"}
+	var b strings.Builder
+	b.WriteString("## 主要功能点变化\n\n")
+	for i := 0; i < 5; i++ {
+		b.WriteString(fmt.Sprintf("- 功能点%d：这是一条足够长的功能点说明，用来触发群消息拆分并验证后续消息不会重复提醒，并且这条说明本身需要覆盖到六十多个字符的上限\n", i+1))
+	}
+	run := &ReleaseRun{ID: "rrun_long", Status: "published", Version: "0.5.54", Tag: "v0.5.54", NotesMD: b.String()}
+	parts := releaseProgressParts(w, run)
+	t.Logf("hl=%d headLen=%d parts=%d lens=%v", len(releaseHighlights(b.String())), len([]rune(parts[0])), len(parts), func() []int {
+		var xs []int
+		for _, x := range parts {
+			xs = append(xs, len([]rune(x)))
+		}
+		return xs
+	}())
+	if len(parts) < 2 {
+		t.Fatalf("long highlights should be split into multiple messages, got %d", len(parts))
+	}
+	for i, part := range parts {
+		if got := len([]rune(part)); got > groupMessageLimit {
+			t.Fatalf("part %d length = %d exceeds group limit %d", i, got, groupMessageLimit)
+		}
+	}
+	all := strings.Join(parts, "\n")
+	if !strings.Contains(all, "主要功能点变化") || !strings.Contains(all, "发布完成") {
+		t.Fatalf("notice lost key content: %q", all)
+	}
+	if !strings.Contains(parts[1], "主要功能点变化（续）") {
+		t.Fatalf("continuation message should carry a continuation heading: %q", parts[1])
+	}
+}
+
+func TestReleaseWatchNotifiesHighlightsAfterPublished(t *testing.T) {
+	notes := "## 主要功能点变化\n\n- 支持更短的节点安装流程\n"
+	run := &ReleaseRun{ID: "rrun_hl", ProjectID: "prj-1", Status: "published", Version: "0.5.19", Tag: "v0.5.19", NotesMD: notes}
+	svc := &fakeReleaseService{onGet: func(string) (*ReleaseRun, error) {
+		cp := *run
+		return &cp, nil
+	}}
+	h, s := newReleaseHarness(t, svc)
+	_ = h.repo.CreateReleaseWatch(context.Background(), &ReleaseWatch{
+		RunID: "rrun_hl", ProjectID: "prj-1", ProjectName: "core", BotID: "bot-1", ChatID: "group-1",
+		ChatType: "group", SenderID: "u1", SenderName: "张三", Version: "0.5.19", Tag: "v0.5.19",
+		LastNotifiedStatus: "publishing",
+	})
+	if err := s.WatchReleases(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	sent := h.notifier.all()
+	if len(sent) != 1 || !strings.Contains(sent[0], "主要功能点变化") || !strings.Contains(sent[0], "支持更短的节点安装流程") {
+		t.Fatalf("published notification missing highlights: %#v", sent)
+	}
+}
+
+func TestHTTPReleaseClientParsesNotes(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"data":{"run":{"id":"rrun_n","project_id":"prj-1","status":"published","version":"0.5.54","tag":"v0.5.54","notes_md":"## 主要功能点变化\n\n- 新能力"}}}`))
+	}))
+	defer srv.Close()
+	run, err := NewHTTPReleaseClient(srv.URL, "tok").GetRun(context.Background(), "rrun_n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(run.NotesMD, "主要功能点变化") {
+		t.Fatalf("notes not parsed: %+v", run)
+	}
+}
+
+func TestReleaseHighlightsFromRealNotesFixture(t *testing.T) {
+	if os.Getenv("SMARTPIPE_NOTES_FIXTURE") == "" {
+		t.Skip("set SMARTPIPE_NOTES_FIXTURE to a notes_md file to validate against real release notes")
+	}
+	raw, err := os.ReadFile(os.Getenv("SMARTPIPE_NOTES_FIXTURE"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := releaseHighlights(string(raw))
+	if len(got) == 0 {
+		t.Fatalf("no highlights extracted from fixture")
+	}
+	w := &ReleaseWatch{ProjectID: "prj-1", ProjectName: "Syntropy", Version: "0.5.54", Tag: "v0.5.54"}
+	parts := releaseProgressParts(w, &ReleaseRun{ID: "rrun_fd0f26b4f639d14c", Status: "published", Version: "0.5.54", Tag: "v0.5.54", NotesMD: string(raw)})
+	for i, part := range parts {
+		if n := len([]rune(part)); n > groupMessageLimit {
+			t.Fatalf("notice part %d length %d exceeds group limit", i, n)
+		}
+	}
+	t.Logf("notice (%d parts):\n%s", len(parts), strings.Join(parts, "\n---\n"))
+}
+
+func TestReleaseWatchSplitsHighlightsWithoutRepeatedMention(t *testing.T) {
+	var notes strings.Builder
+	notes.WriteString("## 主要功能点变化\n\n")
+	for i := 0; i < 5; i++ {
+		notes.WriteString(fmt.Sprintf("- 功能点%d：这是一条足够长的功能点说明，用来触发群消息拆分并验证后续消息不会重复提醒，并且这条说明本身需要覆盖到六十多个字符的上限\n", i+1))
+	}
+	run := &ReleaseRun{ID: "rrun_multi", ProjectID: "prj-1", Status: "published", Version: "0.5.55", Tag: "v0.5.55", NotesMD: notes.String()}
+	svc := &fakeReleaseService{onGet: func(string) (*ReleaseRun, error) {
+		cp := *run
+		return &cp, nil
+	}}
+	h, s := newReleaseHarness(t, svc)
+	_ = h.repo.CreateReleaseWatch(context.Background(), &ReleaseWatch{
+		RunID: "rrun_multi", ProjectID: "prj-1", ProjectName: "core", BotID: "bot-1", ChatID: "group-1",
+		ChatType: "group", SenderID: "u1", SenderName: "张三", Version: "0.5.55", Tag: "v0.5.55",
+		LastNotifiedStatus: "publishing",
+	})
+	if err := s.WatchReleases(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	sent := h.notifier.all()
+	if len(sent) < 2 {
+		t.Fatalf("expected split notification, got %d messages: %#v", len(sent), sent)
+	}
+	for i, part := range sent {
+		if len([]rune(part)) > groupMessageLimit {
+			t.Fatalf("part %d too long: %d", i, len([]rune(part)))
+		}
+	}
+	mentions := h.notifier.allMentions()
+	if len(mentions[0]) != 1 || mentions[0][0].ID != "u1" {
+		t.Fatalf("first message should mention initiator: %#v", mentions[0])
+	}
+	for i := 1; i < len(mentions); i++ {
+		if len(mentions[i]) != 0 {
+			t.Fatalf("continuation message %d should not repeat mention: %#v", i, mentions[i])
+		}
 	}
 }
