@@ -14,7 +14,13 @@ import (
 
 // deliversTo reports whether an artifact declares the given delivery
 // destination (github, update:full, update:thin, update:manifest).
+// GitHub Release is restricted to desktop installers; old executors may still
+// report github on binaries, so both upload and verification use this gate.
 func deliversTo(artifact releasev2.Artifact, destination string) bool {
+	destination = strings.TrimSpace(destination)
+	if strings.EqualFold(destination, "github") {
+		return releasev2.IsGitHubInstaller(artifact)
+	}
 	for _, item := range artifact.Destinations {
 		if strings.EqualFold(strings.TrimSpace(item), destination) {
 			return true
@@ -47,11 +53,10 @@ func githubStaleAssets(release *releasepublish.GitHubRelease, artifacts []releas
 	if release == nil || strings.TrimSpace(version) == "" {
 		return nil
 	}
-	expected := make(map[string]bool, len(artifacts))
-	for _, artifact := range artifacts {
-		if deliversTo(artifact, "github") {
-			expected[artifact.Name] = true
-		}
+	githubArtifacts := releasev2.GitHubInstallersOnly(artifacts)
+	expected := make(map[string]bool, len(githubArtifacts))
+	for _, artifact := range githubArtifacts {
+		expected[artifact.Name] = true
 	}
 	var stale []releasepublish.GitHubAsset
 	for _, asset := range release.Assets {
@@ -79,6 +84,10 @@ func (s *Server) githubSync(ctx context.Context, p *principal, args map[string]a
 	}
 	if err := s.Store.CheckDesktopReleaseGate(ctx, run, targets, artifacts); err != nil {
 		return blockedResult("online_acceptance_required", err.Error()), nil
+	}
+	githubArtifacts := releasev2.GitHubInstallersOnly(artifacts)
+	if len(githubArtifacts) == 0 {
+		return blockedResult("github_installer_missing", "没有可投递到 GitHub Release 的桌面安装包"), nil
 	}
 	owner, repo, err := s.githubRepo(ctx, run.ProjectID)
 	if err != nil {
@@ -168,23 +177,13 @@ func (s *Server) githubSync(ctx context.Context, p *principal, args map[string]a
 	for _, asset := range release.Assets {
 		existing[asset.Name] = asset
 	}
-	uploaded := make([]map[string]any, 0, len(artifacts))
-	skipped := make([]string, 0, len(artifacts))
-	githubFiles := 0
-	for _, artifact := range artifacts {
-		if deliversTo(artifact, "github") {
-			githubFiles++
-		}
-	}
-	progress := newUploadProgress(s.Store, run.ID, "agent:"+p.Token.ID, "github_asset", "github", release.HTMLURL, githubFiles)
+	uploaded := make([]map[string]any, 0, len(githubArtifacts))
+	skipped := make([]string, 0, len(githubArtifacts))
+	progress := newUploadProgress(s.Store, run.ID, "agent:"+p.Token.ID, "github_asset", "github", release.HTMLURL, len(githubArtifacts))
 	progress.begin(ctx)
-	for _, artifact := range artifacts {
-		// GitHub 只收 destinations 里写明 github 的制品。两个平台的
-		// update-bundle.json 同名，硬传上去会互相覆盖/撞名；它本来也只服务于
-		// 升级服务（update:manifest）。
-		if !deliversTo(artifact, "github") {
-			continue
-		}
+	for _, artifact := range githubArtifacts {
+		// 服务端只把桌面安装包投递到 GitHub Release；旧执行器误报在二进制上的
+		// github 目的地以及内部升级清单都不会进入资产列表。
 		if asset, ok := existing[artifact.Name]; ok && asset.Size == artifact.Size && (asset.Digest == "" || sameDigest(asset.Digest, artifact.SHA256)) {
 			skipped = append(skipped, artifact.Name)
 			progress.skipFile(ctx, uploadFile{Name: artifact.Name, Component: "github", Size: artifact.Size})

@@ -405,7 +405,7 @@ func toolsFor(scopes []string) []map[string]any {
 			}),
 		},
 		{
-			"name": "github_asset_upload", "description": "Stream one verified artifact into the draft GitHub release. Select the artifact by artifact_id, by file name (artifact) or by role; re-uploading an asset that already exists with the same size is a no-op.",
+			"name": "github_asset_upload", "description": "Stream one verified desktop installer into the draft GitHub release. Only installer, full or update-full artifacts are accepted; binaries and internal bundles are rejected. Select by artifact_id, file name or role; re-uploading an asset that already exists with the same size is a no-op.",
 			"inputSchema": objectSchema(map[string]any{
 				"credential":  map[string]any{"type": "string"},
 				"release_id":  map[string]any{"type": "integer", "description": "Defaults to the draft created for this run."},
@@ -429,7 +429,7 @@ func toolsFor(scopes []string) []map[string]any {
 			}),
 		},
 		{
-			"name": "github_release_sync", "description": "One-call GitHub publish: reuse or create the draft, upload every verified artifact, check name/size/digest, publish, then read the release back. Safe to repeat.",
+			"name": "github_release_sync", "description": "One-call GitHub publish: reuse or create the draft, upload every verified desktop installer (binaries are filtered out), check name/size/digest, publish, then read the release back. Safe to repeat.",
 			"inputSchema": objectSchema(map[string]any{
 				"credential": map[string]any{"type": "string"},
 				"release_id": map[string]any{"type": "integer", "description": "Defaults to the draft created for this run."},

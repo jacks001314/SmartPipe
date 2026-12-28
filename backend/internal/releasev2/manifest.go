@@ -53,14 +53,20 @@ type RunArtifactManifest struct {
 }
 
 // DefaultDestinations returns the delivery destinations for an artifact. An
-// explicit rule wins; otherwise the artifact kind provides a safe default.
+// explicit rule wins for non-GitHub destinations; otherwise the artifact kind
+// provides a safe default. GitHub Release only receives desktop installers, so
+// stale executors or project rules cannot smuggle binaries into its asset list.
 func DefaultDestinations(kind string, explicit []string) []string {
+	kind = strings.ToLower(strings.TrimSpace(kind))
 	if len(explicit) > 0 {
 		out := make([]string, 0, len(explicit))
 		seen := map[string]bool{}
 		for _, item := range explicit {
 			item = strings.TrimSpace(item)
 			if item == "" || seen[item] {
+				continue
+			}
+			if strings.EqualFold(item, "github") && !isGitHubInstallerKind(kind) {
 				continue
 			}
 			seen[item] = true
@@ -70,19 +76,55 @@ func DefaultDestinations(kind string, explicit []string) []string {
 			return out
 		}
 	}
-	switch strings.ToLower(strings.TrimSpace(kind)) {
+	if isGitHubInstallerKind(kind) {
+		return []string{"github", "update:full"}
+	}
+	switch kind {
 	case "thin", "update-thin":
 		return []string{"update:thin"}
-	case "installer", "full", "update-full":
-		return []string{"github", "update:full"}
 	case "manifest":
 		return []string{"update:manifest"}
 	default:
 		// 其余二进制/内容默认只进升级服务：它们由 update-bundle 引用，不是给用户直接
 		// 下载的。GitHub Release 只放 installer（完整安装包），避免附件列表爆炸。
-		// 需要额外投递 GitHub 的项目在制品规则里显式写 destinations。
 		return []string{"update:full"}
 	}
+}
+
+func isGitHubInstallerKind(kind string) bool {
+	switch strings.ToLower(strings.TrimSpace(kind)) {
+	case "installer", "full", "update-full":
+		return true
+	default:
+		return false
+	}
+}
+
+// GitHubInstallersOnly keeps the GitHub delivery contract explicit at every
+// publishing boundary. A historical row may still carry github on a binary;
+// only installer artifacts are uploaded or verified on GitHub.
+func GitHubInstallersOnly(artifacts []Artifact) []Artifact {
+	out := make([]Artifact, 0, len(artifacts))
+	for _, artifact := range artifacts {
+		if !IsGitHubInstaller(artifact) {
+			continue
+		}
+		out = append(out, artifact)
+	}
+	return out
+}
+
+// IsGitHubInstaller reports whether an artifact is eligible for GitHub Release.
+func IsGitHubInstaller(artifact Artifact) bool {
+	if !isGitHubInstallerKind(artifact.Kind) {
+		return false
+	}
+	for _, item := range artifact.Destinations {
+		if strings.EqualFold(strings.TrimSpace(item), "github") {
+			return true
+		}
+	}
+	return false
 }
 
 func (m *ArtifactManifest) Normalize() {

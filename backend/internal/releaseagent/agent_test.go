@@ -325,10 +325,13 @@ func TestPromptRequiresNoApproval(t *testing.T) {
 func TestPromptAddsGitHubStepsForPublish(t *testing.T) {
 	bundle := testBundle()
 	publish := BuildPrompt(bundle, "http://x/mcp", "smartpipe_release")
-	for _, want := range []string{"github_draft_create", "github_asset_upload", "github_release_get"} {
+	for _, want := range []string{"github_draft_create", "github_asset_upload", "github_release_get", "全部桌面安装包", "服务端硬校验只允许 installer/full/update-full"} {
 		if !strings.Contains(publish, want) {
 			t.Fatalf("publish prompt missing %q", want)
 		}
+	}
+	if strings.Contains(publish, "完成草稿、全部资产上传") {
+		t.Fatal("publish prompt still implies uploading every artifact to GitHub")
 	}
 	bundle.Run.Mode = releasev2.ModeStage
 	stage := BuildPrompt(bundle, "http://x/mcp", "smartpipe_release")

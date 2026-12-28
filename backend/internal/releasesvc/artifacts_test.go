@@ -152,6 +152,7 @@ func TestArtifactRelayUploadRegistersDigest(t *testing.T) {
 	payload := bytes.Repeat([]byte("syntropy-installer\n"), 4096)
 	beginBody, _ := json.Marshal(map[string]any{
 		"run_id": "run_1", "target_id": "windows-amd64", "attempt": 1, "role": "installer",
+		"kind": "installer", "destinations": []string{"github", "update:full"},
 		"name": "SyntropySetup.exe", "size": len(payload),
 	})
 	req, _ := http.NewRequest(http.MethodPost, server.URL+"/internal/release-executors/win-01/artifacts/begin", bytes.NewReader(beginBody))
@@ -196,6 +197,9 @@ func TestArtifactRelayUploadRegistersDigest(t *testing.T) {
 	if artifact.Role != "installer" || artifact.StorageKey == "" || artifact.ContentType != "application/x-msdownload" {
 		t.Fatalf("artifact metadata = %+v", artifact)
 	}
+	if strings.Join(artifact.Destinations, ",") != "github,update:full" {
+		t.Fatalf("installer destinations = %v", artifact.Destinations)
+	}
 	if len(fake.artifacts) != 1 || len(fake.events) != 1 || fake.events[0].Kind != "artifact.uploaded" {
 		t.Fatalf("store artifacts/events = %d %+v", len(fake.artifacts), fake.events)
 	}
@@ -205,6 +209,62 @@ func TestArtifactRelayUploadRegistersDigest(t *testing.T) {
 	stat, err := objects.Stat(context.Background(), artifact.StorageKey)
 	if err != nil || stat.SHA256 != artifact.SHA256 {
 		t.Fatalf("stored object = %+v err=%v", stat, err)
+	}
+}
+
+func TestArtifactRegisterFiltersGitHubForBinary(t *testing.T) {
+	objects, err := releasev2.NewLocalStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	fake := &fakeControlStore{target: &releasev2.Target{
+		RunID: "run_1", TargetID: "windows-amd64", Attempt: 1, Status: releasev2.TargetBuilding,
+		Artifacts: []releasev2.ArtifactRule{{Role: "node-runtime", Kind: "binary", Glob: "dist/node-runtime.exe"}},
+	}}
+	handler := &HTTPHandler{Store: fake, Objects: objects, Token: "svc-token"}
+	server := httptest.NewServer(handler.Handler())
+	defer server.Close()
+
+	payload := bytes.Repeat([]byte("binary-payload\n"), 512)
+	beginBody, _ := json.Marshal(map[string]any{
+		"run_id": "run_1", "target_id": "windows-amd64", "attempt": 1, "role": "node-runtime",
+		"kind": "binary", "destinations": []string{"github", "update:product"},
+		"name": "node-runtime.exe", "size": len(payload),
+	})
+	req, _ := http.NewRequest(http.MethodPost, server.URL+"/internal/release-executors/win-01/artifacts/begin", bytes.NewReader(beginBody))
+	req.Header.Set("Authorization", "Bearer svc-token")
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	beginRaw, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("begin = %d %s", resp.StatusCode, beginRaw)
+	}
+	var ticket artifactBeginResponse
+	if err := json.Unmarshal(beginRaw, &ticket); err != nil {
+		t.Fatal(err)
+	}
+	putReq, _ := http.NewRequest(http.MethodPut, server.URL+ticket.UploadURL, bytes.NewReader(payload))
+	putReq.Header.Set("Authorization", "Bearer svc-token")
+	putReq.ContentLength = int64(len(payload))
+	putResp, err := http.DefaultClient.Do(putReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	putRaw, _ := io.ReadAll(putResp.Body)
+	putResp.Body.Close()
+	if putResp.StatusCode != http.StatusCreated {
+		t.Fatalf("put = %d %s", putResp.StatusCode, putRaw)
+	}
+	var artifact releasev2.Artifact
+	if err := json.Unmarshal(putRaw, &artifact); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(artifact.Destinations, ",") != "update:product" {
+		t.Fatalf("binary destinations = %v, want github filtered out", artifact.Destinations)
 	}
 }
 

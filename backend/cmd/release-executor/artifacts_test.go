@@ -3,7 +3,10 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+
+	"smartpipe/backend/internal/releasev2"
 )
 
 func TestExpandArtifactGlobPlainAndDoubleStar(t *testing.T) {
@@ -43,5 +46,26 @@ func TestExpandArtifactGlobPlainAndDoubleStar(t *testing.T) {
 	}
 	if len(none) != 0 {
 		t.Fatalf("expected no matches, got %v", none)
+	}
+}
+
+func TestArtifactKindFallbackDrivesDestinations(t *testing.T) {
+	root := t.TempDir()
+	file := filepath.Join(root, "dist", "SyntropySetup.exe")
+	if err := os.MkdirAll(filepath.Dir(file), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(file, []byte("fixture"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	rule := releasev2.ArtifactRule{Role: "installer", Glob: "dist/*.exe"}
+	kind := firstNonEmpty(rule.Kind, rule.Role)
+	if got := strings.Join(releasev2.DefaultDestinations(kind, rule.Destinations), ","); got != "github,update:full" {
+		t.Fatalf("installer destinations = %q", got)
+	}
+	rule = releasev2.ArtifactRule{Role: "node-runtime", Kind: "binary", Glob: "dist/*.exe", Destinations: []string{"github", "update:product"}}
+	kind = firstNonEmpty(rule.Kind, rule.Role)
+	if got := strings.Join(releasev2.DefaultDestinations(kind, rule.Destinations), ","); got != "update:product" {
+		t.Fatalf("binary destinations = %q", got)
 	}
 }

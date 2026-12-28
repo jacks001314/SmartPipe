@@ -121,7 +121,7 @@ func uploadArtifactFile(ctx context.Context, client *http.Client, cfg config, en
 	}
 	relPath = filepath.ToSlash(relPath)
 	kind := firstNonEmpty(rule.Kind, rule.Role)
-	destinations := releasev2.DefaultDestinations(rule.Kind, rule.Destinations)
+	destinations := releasev2.DefaultDestinations(kind, rule.Destinations)
 	// 制品平台：规则里显式声明优先（交叉构建），否则用 target 平台。
 	// 产物平台优先取规则声明，其次看文件名里的平台标记（一台构建机会交叉
 	// 构建其它平台的工具包），最后才回落到 target 平台。
@@ -308,7 +308,7 @@ func confirmArtifactUpload(ctx context.Context, client *http.Client, cfg config,
 		"role": rule.Role, "name": name, "size": size, "content_type": contentType, "sha256": digest,
 		"kind": firstNonEmpty(rule.Kind, rule.Role), "path": relPath,
 		"os": firstNonEmpty(rule.OS, nameOS, env.Target.OS), "arch": firstNonEmpty(rule.Arch, nameArch, env.Target.Arch),
-		"destinations": releasev2.DefaultDestinations(rule.Kind, rule.Destinations),
+		"destinations": releasev2.DefaultDestinations(firstNonEmpty(rule.Kind, rule.Role), rule.Destinations),
 	}
 	raw, _ := json.Marshal(body)
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Minute)

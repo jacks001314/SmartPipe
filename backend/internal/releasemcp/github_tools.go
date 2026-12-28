@@ -215,6 +215,9 @@ func (s *Server) githubDispatch(ctx context.Context, p *principal, name string, 
 		if artifact.Role == "upgrade_bundle" {
 			return blockedResult("artifact_invalid", "the upgrade bundle is an internal artifact"), true, nil
 		}
+		if !deliversTo(*artifact, "github") {
+			return blockedResult("artifact_not_installer", "GitHub Release 只允许上传桌面安装包"), true, nil
+		}
 		// 同名同大小的附件已经存在时直接复用，避免重复调用工具把同一文件传两遍。
 		if existing, err := s.githubClient(ctx).GetRelease(ctx, s.githubCredential(ctx, args), owner, repo, releaseID); err == nil {
 			for _, asset := range existing.Assets {
@@ -254,6 +257,9 @@ func (s *Server) githubDispatch(ctx context.Context, p *principal, name string, 
 		}
 		if gateErr = s.Store.CheckDesktopReleaseGate(ctx, gateRun, gateTargets, gateArtifacts); gateErr != nil {
 			return blockedResult("online_acceptance_required", gateErr.Error()), true, nil
+		}
+		if len(releasev2.GitHubInstallersOnly(gateArtifacts)) == 0 {
+			return blockedResult("github_installer_missing", "没有可投递到 GitHub Release 的桌面安装包"), true, nil
 		}
 		owner, repo, err := s.githubRepo(ctx, p.Run.ProjectID)
 		if err != nil {
@@ -351,10 +357,7 @@ func verifyGitHubAssets(release *releasepublish.GitHubRelease, artifacts []relea
 	}
 	var missing []string
 	expected := 0
-	for _, artifact := range artifacts {
-		if !deliversTo(artifact, "github") {
-			continue
-		}
+	for _, artifact := range releasev2.GitHubInstallersOnly(artifacts) {
 		expected++
 		asset, ok := uploaded[artifact.Name]
 		if !ok {
@@ -367,6 +370,9 @@ func verifyGitHubAssets(release *releasepublish.GitHubRelease, artifacts []relea
 		if asset.Digest != "" && !sameDigest(asset.Digest, artifact.SHA256) {
 			missing = append(missing, "digest mismatch "+artifact.Name)
 		}
+	}
+	if expected == 0 {
+		missing = append(missing, "no installer artifacts expected for GitHub Release")
 	}
 	if len(release.Assets) != expected {
 		missing = append(missing, fmt.Sprintf("asset count %d != expected %d", len(release.Assets), expected))

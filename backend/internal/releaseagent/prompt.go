@@ -66,13 +66,13 @@ func BuildPrompt(bundle *releasev2.RunBundle, mcpURL, serverName string) string 
 - release_import：一次完成「生成升级包 + 上传到全部选中的升级服务」，多台服务并行，单台失败不影响其他台
 - update_bundle_build / update_import_stage：需要单独重建升级包或只重试某几台服务时使用
 - update_channel_promote：推进渠道并发布 BOM，带指针 CAS 与失败自动回滚
-- github_release_sync：一次完成 GitHub 草稿、上传全部资产、发布与 digest 回读
+- github_release_sync：一次完成 GitHub 草稿、上传全部桌面安装包、发布与 digest 回读（服务端硬校验只允许 installer/full/update-full，二进制与升级清单不会上传）
 - github_draft_create / github_asset_upload / github_release_publish / github_release_get：需要分步处理 GitHub 时使用
 - release_publish：收口发布
 `)
 	if run.Mode == releasev2.ModePublish {
 		b.WriteString(`
-本次是完整发布（publish）：制品核对通过后，直接调用 github_release_sync 完成草稿、全部资产上传、发布与 digest 回读，再调用 release_publish 收口。
+本次是完整发布（publish）：制品核对通过后，直接调用 github_release_sync 完成草稿、全部桌面安装包上传、发布与 digest 回读，再调用 release_publish 收口。
 `)
 	}
 	b.WriteString(`

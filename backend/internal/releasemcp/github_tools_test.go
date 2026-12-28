@@ -29,7 +29,7 @@ func TestRepoSlugParsesCommonURLs(t *testing.T) {
 func TestVerifyGitHubAssetsDetectsGaps(t *testing.T) {
 	digest := "sha256:" + "a"
 	artifacts := []releasev2.Artifact{
-		{Name: "SyntropySetup.exe", Role: "server-binary", SHA256: digest, Destinations: []string{"github"}},
+		{Name: "SyntropySetup.exe", Role: "installer", Kind: "installer", SHA256: digest, Destinations: []string{"github"}},
 		{Name: "upgrade-bundle.json", Role: "upgrade_bundle", SHA256: digest},
 	}
 	release := &releasepublish.GitHubRelease{Assets: []releasepublish.GitHubAsset{{Name: "SyntropySetup.exe", Digest: digest}}}
@@ -48,11 +48,11 @@ func TestVerifyGitHubAssetsDetectsGaps(t *testing.T) {
 
 func TestVerifyGitHubAssets(t *testing.T) {
 	artifacts := []releasev2.Artifact{
-		{Name: "app.tar.gz", Role: "app-bundle", Size: 176, SHA256: "sha256:aaaa", Destinations: []string{"github"}},
+		{Name: "SyntropySetup.exe", Role: "installer", Kind: "installer", Size: 176, SHA256: "sha256:aaaa", Destinations: []string{"github"}},
 		{Name: "upgrade-bundle.json", Role: "upgrade_bundle", Size: 722, SHA256: "sha256:bbbb"},
 	}
 	release := &releasepublish.GitHubRelease{Assets: []releasepublish.GitHubAsset{
-		{Name: "app.tar.gz", Size: 176, Digest: "aaaa"},
+		{Name: "SyntropySetup.exe", Size: 176, Digest: "aaaa"},
 	}}
 	if gaps := verifyGitHubAssets(release, artifacts); len(gaps) != 0 {
 		t.Fatalf("prefixed/bare digest should match: %v", gaps)
@@ -69,7 +69,7 @@ func TestVerifyGitHubAssets(t *testing.T) {
 	if gaps := verifyGitHubAssets(release, artifacts); len(gaps) != 1 || !strings.Contains(gaps[0], "size mismatch") {
 		t.Fatalf("size mismatch not reported: %v", gaps)
 	}
-	if gaps := verifyGitHubAssets(&releasepublish.GitHubRelease{}, artifacts); len(gaps) != 2 || !strings.Contains(strings.Join(gaps, ";"), "missing asset app.tar.gz") || !strings.Contains(strings.Join(gaps, ";"), "asset count") {
+	if gaps := verifyGitHubAssets(&releasepublish.GitHubRelease{}, artifacts); len(gaps) != 2 || !strings.Contains(strings.Join(gaps, ";"), "missing asset SyntropySetup.exe") || !strings.Contains(strings.Join(gaps, ";"), "asset count") {
 		t.Fatalf("missing asset not reported: %v", gaps)
 	}
 }
@@ -90,5 +90,37 @@ func TestPickArtifact(t *testing.T) {
 	}
 	if _, err := pickArtifact(artifacts, 0, "", ""); err == nil {
 		t.Fatal("empty selector should be rejected")
+	}
+}
+
+func TestVerifyGitHubAssetsRejectsNonInstallerGitHubDestinations(t *testing.T) {
+	artifacts := []releasev2.Artifact{
+		{Name: "node-runtime", Role: "node-runtime", Kind: "binary", Size: 10, SHA256: "sha256:aaaa", Destinations: []string{"github"}},
+		{Name: "update-bundle.json", Role: "update-bundle", Kind: "manifest", Size: 5, SHA256: "sha256:bbbb", Destinations: []string{"github"}},
+		{Name: "SyntropySetup.exe", Role: "installer", Kind: "installer", Size: 20, SHA256: "sha256:cccc", Destinations: []string{"github", "update:full"}},
+	}
+	release := &releasepublish.GitHubRelease{Assets: []releasepublish.GitHubAsset{
+		{Name: "SyntropySetup.exe", Size: 20, Digest: "sha256:cccc"},
+	}}
+	if gaps := verifyGitHubAssets(release, artifacts); len(gaps) != 0 {
+		t.Fatalf("only installer should be expected, gaps = %v", gaps)
+	}
+	release.Assets = append(release.Assets, releasepublish.GitHubAsset{Name: "node-runtime", Size: 10, Digest: "sha256:aaaa"})
+	if gaps := verifyGitHubAssets(release, artifacts); len(gaps) != 1 || !strings.Contains(gaps[0], "asset count") {
+		t.Fatalf("extra binary should fail verification, gaps = %v", gaps)
+	}
+	release.Assets = []releasepublish.GitHubAsset{{Name: "node-runtime", Size: 10, Digest: "sha256:aaaa"}}
+	if gaps := verifyGitHubAssets(release, artifacts); len(gaps) != 1 || !strings.Contains(strings.Join(gaps, ";"), "missing asset SyntropySetup.exe") {
+		t.Fatalf("installer must still be required, gaps = %v", gaps)
+	}
+}
+
+func TestVerifyGitHubAssetsRejectsEmptyInstallerSet(t *testing.T) {
+	artifacts := []releasev2.Artifact{
+		{Name: "node-runtime", Role: "node-runtime", Kind: "binary", Destinations: []string{"github"}},
+	}
+	release := &releasepublish.GitHubRelease{}
+	if gaps := verifyGitHubAssets(release, artifacts); len(gaps) != 1 || !strings.Contains(gaps[0], "no installer") {
+		t.Fatalf("empty installer set should be rejected, gaps = %v", gaps)
 	}
 }
